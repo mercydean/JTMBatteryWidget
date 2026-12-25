@@ -1,6 +1,16 @@
 import Foundation
 import SwiftUI
 
+@inline(__always)
+func L(_ key: String) -> String {
+    NSLocalizedString(key, comment: "")
+}
+
+@inline(__always)
+func LF(_ key: String, _ args: CVarArg...) -> String {
+    String(format: NSLocalizedString(key, comment: ""), arguments: args)
+}
+
 /// 电池充放电状态
 enum BatteryChargeState: String, Codable, Equatable {
     case charging
@@ -9,9 +19,9 @@ enum BatteryChargeState: String, Codable, Equatable {
 
     var displayText: String {
         switch self {
-        case .charging: return "充电中"
-        case .discharging: return "骑行放电"
-        case .idle: return "待机"
+        case .charging: return L("充电中")
+        case .discharging: return L("骑行放电")
+        case .idle: return L("待机")
         }
     }
 
@@ -36,11 +46,11 @@ enum SpeedBand: String, Codable, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .idle: return "怠速/等灯"
-        case .low: return "低速巡航"
-        case .medium: return "中速通勤"
-        case .high: return "高速骑行"
-        case .sprint: return "极速冲刺"
+        case .idle: return L("怠速/等灯")
+        case .low: return L("低速巡航")
+        case .medium: return L("中速通勤")
+        case .high: return L("高速骑行")
+        case .sprint: return L("极速冲刺")
         }
     }
 
@@ -143,11 +153,11 @@ struct RideTripRecord: Codable, Identifiable, Equatable {
         let m = (total % 3600) / 60
         let s = total % 60
         if h > 0 {
-            return String(format: "%d小时%02d分", h, m)
+            return LF("%lld小时%02lld分", h, m)
         } else if m > 0 {
-            return String(format: "%d分%02d秒", m, s)
+            return LF("%lld分%02lld秒", m, s)
         } else {
-            return "\(s)秒"
+            return LF("%lld秒", s)
         }
     }
 }
@@ -301,11 +311,11 @@ struct LearnedEfficiencyProfile: Codable, Equatable {
 
     var calibrationLabel: String {
         if totalTrackedKm < 0.3 {
-            return "物理模型估算（骑行后自动校准）"
+            return L("物理模型估算（骑行后自动校准）")
         } else if totalTrackedKm < 5.0 {
-            return String(format: "自学习校准中（已采 %.1f km）", totalTrackedKm)
+            return LF("自学习校准中（已采 %.1f km）", totalTrackedKm)
         } else {
-            return String(format: "已精准校准（实测 %.1f km）", totalTrackedKm)
+            return LF("已精准校准（实测 %.1f km）", totalTrackedKm)
         }
     }
 
@@ -458,19 +468,19 @@ struct BatterySnapshot: Codable, Equatable {
     /// 保护告警中文列表
     var protectionAlerts: [String] {
         let flags: [(UInt16, String)] = [
-            (1 << 0, "单体过压"),
-            (1 << 1, "单体欠压"),
-            (1 << 2, "整组过压"),
-            (1 << 3, "整组欠压"),
-            (1 << 4, "充电过温"),
-            (1 << 5, "充电低温"),
-            (1 << 6, "放电过温"),
-            (1 << 7, "放电低温"),
-            (1 << 8, "充电过流"),
-            (1 << 9, "放电过流"),
-            (1 << 10, "短路保护"),
-            (1 << 11, "前端IC异常"),
-            (1 << 12, "软件锁定MOS")
+            (1 << 0, L("单体过压")),
+            (1 << 1, L("单体欠压")),
+            (1 << 2, L("整组过压")),
+            (1 << 3, L("整组欠压")),
+            (1 << 4, L("充电过温")),
+            (1 << 5, L("充电低温")),
+            (1 << 6, L("放电过温")),
+            (1 << 7, L("放电低温")),
+            (1 << 8, L("充电过流")),
+            (1 << 9, L("放电过流")),
+            (1 << 10, L("短路保护")),
+            (1 << 11, L("前端IC异常")),
+            (1 << 12, L("软件锁定MOS"))
         ]
         return flags.compactMap { (protectionMask & $0.0) != 0 ? $0.1 : nil }
     }
@@ -533,9 +543,9 @@ enum BMSProtocolType: String, Codable, CaseIterable, Equatable {
 
     var displayName: String {
         switch self {
-        case .jbd: return "嘉佰达 JBD"
-        case .daly: return "达锂 Daly"
-        case .jk: return "极空 JK"
+        case .jbd: return L("嘉佰达 JBD")
+        case .daly: return L("达锂 Daly")
+        case .jk: return L("极空 JK")
         }
     }
 }
@@ -781,7 +791,11 @@ struct MultiBatteryState: Codable, Equatable {
 
 /// 用户配置（存储于共享容器，供主 App 与小组件共享）
 struct BatteryUserSettings: Codable, Equatable {
-    var displayName: String = "电池组"
+    static let defaultPlaceholderNames: Set<String> = [
+        "", "JTM黄金锂电", "我的电池组", "电池组", "電池組", "电车电池组", "電車電池組", "EV Battery", "Battery Pack"
+    ]
+
+    var displayName: String = ""
     /// 已废弃的手动续航字段（仅保留解码兼容性，不再需要用户手动输入）
     var fullRangeKm: Double = 80.0
     /// 已绑定的蓝牙电池列表（支持双电池/多电池自动重连与合并显示）
@@ -789,6 +803,15 @@ struct BatteryUserSettings: Codable, Equatable {
     /// 兼容旧版本的单设备字段
     var savedPeripheralUUID: String? = nil
     var savedPeripheralName: String? = nil
+
+    /// 随系统语言自动适配的显示名称（用户未自定义时自动按简/繁/英显示）
+    var localizedDisplayName: String {
+        let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if Self.defaultPlaceholderNames.contains(trimmed) {
+            return L("电车电池组")
+        }
+        return trimmed
+    }
 
     enum CodingKeys: String, CodingKey {
         case displayName
@@ -799,7 +822,7 @@ struct BatteryUserSettings: Codable, Equatable {
     }
 
     init(
-        displayName: String = "电池组",
+        displayName: String = "",
         fullRangeKm: Double = 80.0,
         boundDevices: [BoundBatteryDevice] = [],
         savedPeripheralUUID: String? = nil,
@@ -814,9 +837,8 @@ struct BatteryUserSettings: Codable, Equatable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        let rawName = try container.decodeIfPresent(String.self, forKey: .displayName) ?? "电池组"
-        // 自动将旧版默认品牌名迁移为简洁通用名称
-        self.displayName = (rawName == "JTM黄金锂电" || rawName == "我的电池组") ? "电池组" : rawName
+        let rawName = try container.decodeIfPresent(String.self, forKey: .displayName) ?? ""
+        self.displayName = Self.defaultPlaceholderNames.contains(rawName) ? "" : rawName
         self.fullRangeKm = try container.decodeIfPresent(Double.self, forKey: .fullRangeKm) ?? 80.0
         self.savedPeripheralUUID = try container.decodeIfPresent(String.self, forKey: .savedPeripheralUUID)
         self.savedPeripheralName = try container.decodeIfPresent(String.self, forKey: .savedPeripheralName)

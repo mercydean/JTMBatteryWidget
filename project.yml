@@ -6,14 +6,19 @@ options:
   xcodeVersion: "15.4"
   createIntermediateGroups: true
   defaultConfig: Release
+  developmentLanguage: zh-Hans
+  knownRegions:
+    - zh-Hans
+    - zh-Hant
+    - en
 
 settings:
   base:
     SWIFT_VERSION: "5.9"
     TARGETED_DEVICE_FAMILY: "1"
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
-    MARKETING_VERSION: "2.3.0"
-    CURRENT_PROJECT_VERSION: "8"
+    MARKETING_VERSION: "2.4.0"
+    CURRENT_PROJECT_VERSION: "9"
     ENABLE_BITCODE: "NO"
     SUPPORTS_MACCATALYST: "NO"
     SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: "NO"

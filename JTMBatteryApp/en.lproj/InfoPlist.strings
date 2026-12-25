@@ -1,0 +1,6 @@
+"CFBundleDisplayName" = "EV Battery";
+"CFBundleName" = "EV Battery";
+"NSBluetoothAlwaysUsageDescription" = "Connects via Bluetooth to your EV lithium battery BMS to read real-time charge, voltage, power, and temperature for widgets and Live Activities.";
+"NSBluetoothPeripheralUsageDescription" = "Connects to your EV lithium battery BMS over Bluetooth to sync battery levels to Home Screen widgets.";
+"NSLocationWhenInUseUsageDescription" = "Tracks riding speed and distance to automatically calculate energy consumption per speed band and remaining range.";
+"NSLocationAlwaysAndWhenInUseUsageDescription" = "Continuously measures ride distance and Wh/km efficiency while riding with the screen locked to auto-calibrate range; GPS sleeps automatically when parked.";

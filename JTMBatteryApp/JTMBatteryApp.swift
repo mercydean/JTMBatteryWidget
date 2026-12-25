@@ -66,7 +66,7 @@ struct JTMBatteryApp: App {
                     let anyOnline = state.packs.contains(where: { $0.isConnected })
                     bleManager.liveActivity.sync(
                         multiState: state,
-                        displayName: bleManager.settings.displayName,
+                        displayName: bleManager.settings.localizedDisplayName,
                         isAnyPackConnected: anyOnline,
                         isInForeground: false
                     )

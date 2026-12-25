@@ -49,11 +49,11 @@ struct BatteryLiveActivityAttributes: ActivityAttributes {
         }
 
         var statusLabel: String {
-            if !isConnected { return "自动重连中" }
-            if isCharging { return "充电中" }
-            if isLowBattery { return "电量不足" }
-            if speedKmh >= 3.0 || current < -1.0 { return "骑行中" }
-            return "待机在线"
+            if !isConnected { return L("自动重连中") }
+            if isCharging { return L("充电中") }
+            if isLowBattery { return L("电量不足") }
+            if speedKmh >= 3.0 || current < -1.0 { return L("骑行中") }
+            return L("待机在线")
         }
     }
 

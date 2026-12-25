@@ -69,16 +69,16 @@ final class BatteryAlertManager: NSObject, ObservableObject {
         // 一级紧急预警（默认 <= 15%）
         if preciseSOC <= Double(threshold) && !hasAlertedLow {
             hasAlertedLow = true
-            let title = "⚠️ 电池电量不足 \(threshold)%（当前 \(String(format: "%.1f", preciseSOC))%）"
-            let body = "预计剩余里程仅约 \(estimatedRangeKm) km（\(String(format: "%.1f", voltage))V），请尽快寻找充电点或规划返程。"
+            let title = LF("⚠️ 电池电量不足 %lld%%（当前 %.1f%%）", threshold, preciseSOC)
+            let body = LF("预计剩余里程仅约 %lld km（%.1fV），请尽快寻找充电点或规划返程。", estimatedRangeKm, voltage)
             deliverUrgentNotification(id: "jtm_low_battery_tier1", title: title, body: body)
         }
 
         // 二级危急预警（<= 8%）
         if preciseSOC <= 8.0 && !hasAlertedCritical {
             hasAlertedCritical = true
-            let title = "🚨 电池电量严重不足（\(String(format: "%.1f", preciseSOC))%）"
-            let body = "预计仅剩约 \(estimatedRangeKm) km（\(String(format: "%.1f", voltage))V），随时可能欠压断电，请立即充电！"
+            let title = LF("🚨 电池电量严重不足（%.1f%%）", preciseSOC)
+            let body = LF("预计仅剩约 %lld km（%.1fV），随时可能欠压断电，请立即充电！", estimatedRangeKm, voltage)
             deliverUrgentNotification(id: "jtm_low_battery_tier2", title: title, body: body)
         }
     }
@@ -88,11 +88,11 @@ final class BatteryAlertManager: NSObject, ObservableObject {
         requestPermissionIfNeeded { [weak self] granted in
             guard let self else { return }
             guard granted else {
-                self.lastAlertDescription = "未获通知权限，请在系统设置开启"
+                self.lastAlertDescription = L("未获通知权限，请在系统设置开启")
                 return
             }
-            let title = "⚠️ [测试] 电量不足 15%（模拟 \(String(format: "%.1f", min(14.5, currentSOC)))%）"
-            let body = "预计剩余里程约 \(max(1, rangeKm)) km。此为时效性紧急报警测试，实际低于阈值会自动推送并响铃。"
+            let title = LF("⚠️ [测试] 电量不足 15%%（模拟 %.1f%%）", min(14.5, currentSOC))
+            let body = LF("预计剩余里程约 %lld km。低于阈值会自动推送提醒。", max(1, rangeKm))
             self.deliverUrgentNotification(id: "jtm_low_battery_test_\(Int(Date().timeIntervalSince1970))", title: title, body: body)
         }
     }

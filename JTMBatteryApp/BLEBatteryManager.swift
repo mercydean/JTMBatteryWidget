@@ -23,10 +23,10 @@ enum PackConnectionState: Equatable {
 
     var displayText: String {
         switch self {
-        case .disconnected: return "已断开"
-        case .connecting: return "连接中..."
-        case .reconnecting: return "靠近自动连"
-        case .connected: return "已连接"
+        case .disconnected: return L("已断开")
+        case .connecting: return L("连接中...")
+        case .reconnecting: return L("靠近自动连")
+        case .connected: return L("已连接")
         }
     }
 
@@ -46,8 +46,8 @@ enum BLEConnectionState: Equatable {
     var statusText: String {
         switch self {
         case .bluetoothUnavailable(let reason): return reason
-        case .disconnected: return "未绑定电池"
-        case .scanning: return "正在扫描周边电池..."
+        case .disconnected: return L("未绑定电池")
+        case .scanning: return L("正在扫描周边电池...")
         case .connecting(let text): return text
         case .connected(let text): return text
         }
@@ -276,7 +276,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
 
     func startScanning() {
         guard centralManager.state == .poweredOn else {
-            lastErrorMessage = "请先在系统设置中开启手机蓝牙"
+            lastErrorMessage = L("请先在系统设置中开启手机蓝牙")
             return
         }
         stopAutoDiscoveryScan()
@@ -430,6 +430,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
                 session.peripheral = p
                 p.delegate = self
                 markSessionConnected(session)
+        liveActivity.cancelDisconnectAutoEnd()
                 if session.writeCharacteristic != nil && session.notifyCharacteristic != nil {
                     enqueueCommand(.basicInfo, for: session, urgent: true)
                 } else if !session.isDiscoveringGATT {
@@ -444,12 +445,9 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             }
         }
 
-        if isInForeground {
-            if missingImmediately {
-                startAutoDiscoveryScanIfNeeded(reason: "缓存未命中已绑定电池", force: true)
-            } else if anyNotYetConnected {
-                scheduleForegroundAssistScan()
-            }
+        if isInForeground && (missingImmediately || anyNotYetConnected) {
+            // 0ms 立即拉起高占空比扫描，让 iOS 蓝牙射频第一时间捕获两块电池的广播包，连齐瞬间即停扫
+            startAutoDiscoveryScanIfNeeded(reason: missingImmediately ? "缓存未命中立即扫描" : "加速双电池并发秒连", force: true)
         }
 
         ensurePollingTimerRunning()
@@ -490,6 +488,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         }
         log("已手动断开电池: \(idString)")
         refreshAggregateConnectionState()
+        checkAndScheduleLiveActivityAutoEndIfAllOffline(immediate: true)
     }
 
     func disconnectAll() {
@@ -527,9 +526,8 @@ final class BLEBatteryManager: NSObject, ObservableObject {
     }
 
     func updateSettings(displayName: String) {
-        settings.displayName = displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? "我的电池组"
-            : displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        settings.displayName = trimmed.isEmpty ? "" : trimmed
         SharedBatteryStore.shared.saveSettings(settings)
         forceReloadWidgets(reason: "更新设置")
         log("已保存设置并通知小组件刷新")
@@ -539,7 +537,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         let anyOnline = settings.boundDevices.contains { packConnectionStates[$0.id] == .connected }
         liveActivity.sync(
             multiState: multiState,
-            displayName: settings.displayName,
+            displayName: settings.localizedDisplayName,
             isAnyPackConnected: anyOnline,
             isInForeground: true,
             forceStart: true
@@ -581,7 +579,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         forceReloadWidgets(reason: "写入单电演示数据")
         liveActivity.sync(
             multiState: state,
-            displayName: settings.displayName,
+            displayName: settings.localizedDisplayName,
             isAnyPackConnected: true,
             isInForeground: isInForeground
         )
@@ -595,7 +593,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         forceReloadWidgets(reason: "写入双电演示数据")
         liveActivity.sync(
             multiState: state,
-            displayName: settings.displayName,
+            displayName: settings.localizedDisplayName,
             isAnyPackConnected: true,
             isInForeground: isInForeground
         )
@@ -605,14 +603,17 @@ final class BLEBatteryManager: NSObject, ObservableObject {
     func handleScenePhaseChange(isActive: Bool) {
         isInForeground = isActive
         traceStore.record(.lifecycle, level: .info, "App 切换至\(isActive ? "前台" : "后台")")
-        let anyOnline = settings.boundDevices.contains { packConnectionStates[$0.id] == .connected }
+        let anyOnline = settings.boundDevices.contains { bound in
+            guard let u = UUID(uuidString: bound.id) else { return false }
+            return sessions[u]?.rawState == .connected
+        }
         if isActive {
             endBackgroundExecutionIfNeeded()
             connectAllBoundDevices(reason: "切回前台")
             ensurePollingTimerRunning()
             liveActivity.handleReturnToForeground(
                 multiState: multiState,
-                displayName: settings.displayName,
+                displayName: settings.localizedDisplayName,
                 isAnyPackConnected: anyOnline
             )
         } else {
@@ -624,7 +625,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
                 forceReloadWidgets(reason: "切入后台")
                 liveActivity.sync(
                     multiState: current,
-                    displayName: settings.displayName,
+                    displayName: settings.localizedDisplayName,
                     isAnyPackConnected: anyOnline,
                     isInForeground: false
                 )
@@ -772,6 +773,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         // 防止对已经连接且正在发现 GATT 或已就绪的外设重复调用 handleConnectedPeripheral！
         if peripheral.state == .connected {
             markSessionConnected(session)
+        liveActivity.cancelDisconnectAutoEnd()
             if session.writeCharacteristic != nil && session.notifyCharacteristic != nil {
                 enqueueCommand(.basicInfo, for: session, urgent: true)
             } else if !session.isDiscoveringGATT {
@@ -863,18 +865,19 @@ final class BLEBatteryManager: NSObject, ObservableObject {
 
         lastAutoDiscoveryScanAt = Date()
         isAutoDiscoveryScanning = true
+        // AllowDuplicatesKey=true 确保第二块离线电池在短窗口内持续上报广播，连齐瞬间自动停扫
         centralManager.scanForPeripherals(
             withServices: nil,
-            options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
+            options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
         )
-        log("静默辅助扫描已绑定电池（\(reason)）...")
+        log("高频辅助扫描已绑定电池（\(reason)）...")
 
         autoScanStopWork?.cancel()
         let stopWork = DispatchWorkItem { [weak self] in
             self?.stopAutoDiscoveryScan()
         }
         autoScanStopWork = stopWork
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8.0, execute: stopWork)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12.0, execute: stopWork)
     }
 
     private func stopAutoDiscoveryScan() {
@@ -896,6 +899,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         session.lastRxAt = nil
         session.resetLinkState()
         markSessionConnected(session)
+        liveActivity.cancelDisconnectAutoEnd()
 
         if alertManager.authorizationStatus == .notDetermined {
             alertManager.requestPermissionIfNeeded()
@@ -909,6 +913,11 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             assistScanDelayWork?.cancel()
             assistScanDelayWork = nil
             stopAutoDiscoveryScan()
+        } else if isInForeground {
+            // 第一块连上后，0.35s 立即助推其余仍挂起的电池，消除 iOS 蓝牙 HCI 队列先后阻塞
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.boostRemainingOfflineBatteriesAfterConnect()
+            }
         }
 
         if isInForeground {
@@ -919,6 +928,33 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         }
 
         attachCachedCharacteristicsOrDiscover(for: peripheral, session: session)
+    }
+
+    private func boostRemainingOfflineBatteriesAfterConnect() {
+        guard centralManager.state == .poweredOn, isInForeground else { return }
+        var anyStillOffline = false
+        let now = Date()
+        for bound in settings.boundDevices {
+            guard let uuid = UUID(uuidString: bound.id),
+                  !manualDisconnectIDs.contains(uuid) else { continue }
+            let session = ensureSession(for: uuid, displayName: bound.displayLabel)
+            guard session.rawState != .connected else { continue }
+            anyStillOffline = true
+            if let p = session.peripheral ?? peripheralsByID[uuid] ?? centralManager.retrievePeripherals(withIdentifiers: [uuid]).first {
+                peripheralsByID[uuid] = p
+                let stuck = p.state == .connecting && (session.connectInitiatedAt.map { now.timeIntervalSince($0) > 1.8 } ?? true)
+                if stuck {
+                    log("[\(bound.displayLabel)] 另一块已连上，刷新挂起连接消除排队延迟")
+                    centralManager.cancelPeripheralConnection(p)
+                    initiateConnect(peripheral: p, session: session, isReconnect: true)
+                } else if p.state == .disconnected {
+                    initiateConnect(peripheral: p, session: session, isReconnect: true)
+                }
+            }
+        }
+        if anyStillOffline {
+            startAutoDiscoveryScanIfNeeded(reason: "首块连上后助推剩余电池", force: true)
+        }
     }
 
     private func attachCachedCharacteristicsOrDiscover(for peripheral: CBPeripheral, session: BatterySession) {
@@ -1287,7 +1323,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         let now = Date()
         var anyOfflineBound = false
 
-        for bound in settings.boundDevices {
+        for (packIndex, bound) in settings.boundDevices.enumerated() {
             guard let uuid = UUID(uuidString: bound.id),
                   !manualDisconnectIDs.contains(uuid) else { continue }
             let session = ensureSession(for: uuid, displayName: bound.displayLabel)
@@ -1305,7 +1341,6 @@ final class BLEBatteryManager: NSObject, ObservableObject {
                     continue
                 }
 
-                // 静默看门狗（已锁定协议才在 20s 断开重建，未锁定协议先给足多协议探测时间）
                 if !isBackground && session.protocolLocked,
                    let connectedAt = session.lastConnectedAt,
                    now.timeIntervalSince(session.lastRxAt ?? connectedAt) > 20.0 {
@@ -1315,10 +1350,24 @@ final class BLEBatteryManager: NSObject, ObservableObject {
                 }
 
                 session.pollStep += 1
-                enqueueCommand(.basicInfo, for: session, urgent: false)
+                let staggerDelay = Double(packIndex) * 0.25
                 let cellModulo = currentForegroundPollInterval <= 1.2 ? 12 : 5
-                if !isBackground && session.protocolLocked && session.pollStep % cellModulo == 0 {
-                    enqueueCommand(.cellVoltages, for: session, urgent: false)
+                let shouldPollCells = !isBackground && session.protocolLocked && session.pollStep % cellModulo == 0
+
+                if staggerDelay <= 0.01 {
+                    enqueueCommand(.basicInfo, for: session, urgent: false)
+                    if shouldPollCells {
+                        enqueueCommand(.cellVoltages, for: session, urgent: false)
+                    }
+                } else {
+                    // 多电池错峰 250ms 发包，避免同时争抢蓝牙连接时隙导致其中一块响应变慢
+                    DispatchQueue.main.asyncAfter(deadline: .now() + staggerDelay) { [weak self] in
+                        guard let self, session.peripheral?.state == .connected else { return }
+                        self.enqueueCommand(.basicInfo, for: session, urgent: false)
+                        if shouldPollCells {
+                            self.enqueueCommand(.cellVoltages, for: session, urgent: false)
+                        }
+                    }
                 }
 
                 if !isBackground && now.timeIntervalSince(session.lastRSSIReadAt) >= 15.0 {
@@ -1333,8 +1382,8 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             }
         }
 
-        if anyOfflineBound && !isBackground && Date().timeIntervalSince(lastAutoDiscoveryScanAt) >= 18.0 {
-            startAutoDiscoveryScanIfNeeded(reason: "定期静默补连离线电池", force: false)
+        if anyOfflineBound && !isBackground && Date().timeIntervalSince(lastAutoDiscoveryScanAt) >= 16.0 {
+            startAutoDiscoveryScanIfNeeded(reason: "补连离线电池", force: false)
         }
     }
 
@@ -1580,7 +1629,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
 
         liveActivity.sync(
             multiState: newState,
-            displayName: settings.displayName,
+            displayName: settings.localizedDisplayName,
             isAnyPackConnected: anyOnline,
             isInForeground: isInForeground
         )
@@ -1632,7 +1681,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         let anyOnline = current.packs.contains(where: { $0.isConnected })
         liveActivity.sync(
             multiState: current,
-            displayName: settings.displayName,
+            displayName: settings.localizedDisplayName,
             isAnyPackConnected: anyOnline,
             isInForeground: isInForeground
         )
@@ -1662,16 +1711,16 @@ final class BLEBatteryManager: NSObject, ObservableObject {
     private func refreshAggregateConnectionState() {
         switch centralManager.state {
         case .poweredOff:
-            connectionState = .bluetoothUnavailable("手机蓝牙已关闭")
+            connectionState = .bluetoothUnavailable(L("手机蓝牙已关闭"))
             return
         case .unauthorized:
-            connectionState = .bluetoothUnavailable("未授予蓝牙权限，请在系统设置开启")
+            connectionState = .bluetoothUnavailable(L("未授予蓝牙权限，请在系统设置开启"))
             return
         case .unsupported:
-            connectionState = .bluetoothUnavailable("当前设备不支持低功耗蓝牙")
+            connectionState = .bluetoothUnavailable(L("当前设备不支持低功耗蓝牙"))
             return
         case .unknown, .resetting:
-            connectionState = .bluetoothUnavailable("蓝牙初始化中...")
+            connectionState = .bluetoothUnavailable(L("蓝牙初始化中..."))
             return
         case .poweredOn:
             lastErrorMessage = nil
@@ -1696,18 +1745,20 @@ final class BLEBatteryManager: NSObject, ObservableObject {
 
         if connectedCount == total {
             if total == 1, let only = settings.boundDevices.first {
-                connectionState = .connected("已连接 · \(only.displayLabel)")
+                connectionState = .connected(LF("已连接 · %@", only.displayLabel))
             } else {
-                connectionState = .connected("已连接 \(connectedCount)/\(total) 块电池")
+                connectionState = .connected(LF("已连接 %lld/%lld 块电池", connectedCount, total))
             }
         } else if connectedCount > 0 {
-            let suffix = reconnectingCount > 0 ? " · \(reconnectingCount) 块自动连中" : " · \(total - connectedCount) 块离线"
-            connectionState = .connected("在线 \(connectedCount)/\(total)\(suffix)")
+            let suffix = reconnectingCount > 0
+                ? LF(" · %lld 块自动连中", reconnectingCount)
+                : LF(" · %lld 块离线", total - connectedCount)
+            connectionState = .connected(LF("在线 %lld/%lld%@", connectedCount, total, suffix))
         } else if reconnectingCount > 0 {
             if total == 1, let only = settings.boundDevices.first {
-                connectionState = .connecting("靠近自动连 · \(only.displayLabel)")
+                connectionState = .connecting(LF("靠近自动连 · %@", only.displayLabel))
             } else {
-                connectionState = .connecting("靠近自动连 · \(total) 块待命")
+                connectionState = .connecting(LF("靠近自动连 · %lld 块待命", total))
             }
         } else {
             connectionState = .disconnected
@@ -1724,7 +1775,8 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         packRSSIs.removeValue(forKey: idString)
 
         if !isInForeground {
-            extendBackgroundExecution(reason: "后台断链重挂", duration: 8.0)
+            // 留足 12 秒后台保活窗口：确保 8 秒断连确认 + 结束灵动岛 XPC 调用可靠完成
+            extendBackgroundExecution(reason: "后台断链重挂与灵动岛清理", duration: 12.0)
         }
 
         let bound = isDeviceBound(id)
@@ -1738,6 +1790,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             packConnectionStates[idString] = .disconnected
             markPackConnectionInMultiState(idString: idString, isConnected: false)
             refreshAggregateConnectionState()
+            checkAndScheduleLiveActivityAutoEndIfAllOffline(immediate: manual)
             return
         }
 
@@ -1753,6 +1806,22 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             let delay: TimeInterval = isFlapping ? 1.2 : 0.0
             log("[\(label)] 链路断开（\(error?.localizedDescription ?? "保护板主动断开")），\(delay == 0 ? "0ms 同步重连" : "1.2s 防抖重连")")
             scheduleReconnect(for: session, delay: delay)
+        }
+
+        checkAndScheduleLiveActivityAutoEndIfAllOffline(immediate: false)
+    }
+
+    private func checkAndScheduleLiveActivityAutoEndIfAllOffline(immediate: Bool) {
+        guard multiState?.isDemoData != true else { return }
+        let anyRawConnected = settings.boundDevices.contains { bound in
+            guard let u = UUID(uuidString: bound.id) else { return false }
+            return sessions[u]?.rawState == .connected
+        }
+        if !anyRawConnected {
+            liveActivity.scheduleDisconnectAutoEnd(
+                graceSeconds: immediate ? 0.0 : 8.0,
+                reason: immediate ? "已断开蓝牙，立即关闭灵动岛" : "离开车辆蓝牙断开超 8 秒，自动关闭灵动岛"
+            )
         }
     }
 
@@ -1811,6 +1880,7 @@ extension BLEBatteryManager: CBCentralManagerDelegate {
                 case .connected:
                     session.lastConnectedAt = Date()
                     markSessionConnected(session)
+        liveActivity.cancelDisconnectAutoEnd()
                     log("[\(label)] 恢复在线状态，快速恢复读写通道")
                     attachCachedCharacteristicsOrDiscover(for: restored, session: session)
                 case .connecting:
@@ -1830,6 +1900,18 @@ extension BLEBatteryManager: CBCentralManagerDelegate {
             log("系统蓝牙就绪，自动恢复全部已绑定电池连接")
             shouldAutoConnectWhenPoweredOn = false
             connectAllBoundDevices(reason: "蓝牙就绪自动连接")
+        case .poweredOff:
+            for bound in settings.boundDevices {
+                if let u = UUID(uuidString: bound.id) {
+                    sessions[u]?.rawState = .disconnected
+                    sessions[u]?.displayState = .disconnected
+                    packConnectionStates[bound.id] = .disconnected
+                }
+            }
+            if multiState?.isDemoData != true {
+                liveActivity.stopAll(reason: "手机蓝牙已关闭，自动关闭灵动岛")
+            }
+            refreshAggregateConnectionState()
         default:
             refreshAggregateConnectionState()
         }
@@ -1846,18 +1928,18 @@ extension BLEBatteryManager: CBCentralManagerDelegate {
         let advName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
         let name = (advName ?? peripheral.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // 命中已绑定电池：若离线或挂起超 8 秒仍未连上，立刻用最新发现的外设直连！
+        // 命中已绑定电池：若离线或挂起超 2.5 秒仍未连上，立刻用最新发现的外设刷新直连！
         if let matchedBound = settings.boundDevices.first(where: {
             $0.id == peripheral.identifier.uuidString || (!name.isEmpty && $0.name.caseInsensitiveCompare(name) == .orderedSame)
         }), let boundUUID = UUID(uuidString: matchedBound.id), !manualDisconnectIDs.contains(boundUUID) {
             let session = ensureSession(for: peripheral.identifier, displayName: matchedBound.displayLabel)
-            let stuckConnecting = peripheral.state == .connecting && (session.connectInitiatedAt.map { Date().timeIntervalSince($0) > 8.0 } ?? false)
+            let stuckConnecting = peripheral.state == .connecting && (session.connectInitiatedAt.map { Date().timeIntervalSince($0) > 2.5 } ?? false)
             if stuckConnecting {
-                log("[\(matchedBound.displayLabel)] 发现新鲜广播包（\(RSSI.intValue) dBm），重置卡住的连接重新直连")
+                log("[\(matchedBound.displayLabel)] 收到新鲜广播（\(RSSI.intValue) dBm），立即刷新连接")
                 centralManager.cancelPeripheralConnection(peripheral)
                 initiateConnect(peripheral: peripheral, session: session, isReconnect: true)
             } else if peripheral.state == .disconnected {
-                log("[\(matchedBound.displayLabel)] 捕捉到广播包（\(RSSI.intValue) dBm），立即直连")
+                log("[\(matchedBound.displayLabel)] 捕捉到广播（\(RSSI.intValue) dBm），立即直连")
                 initiateConnect(peripheral: peripheral, session: session, isReconnect: true)
             }
         }

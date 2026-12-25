@@ -33,6 +33,10 @@ jobs:
           plutil -p JTMBatteryWidget/JTMBatteryWidget.entitlements
           plutil -p JTMBatteryApp/Info.plist
           plutil -p JTMBatteryWidget/Info.plist
+          for f in JTMBatteryApp/*.lproj/*.strings JTMBatteryWidget/*.lproj/*.strings; do
+            echo "Linting $f"
+            plutil -lint "$f"
+          done
 
       - name: Build unsigned Release app + WidgetKit extension
         run: |
@@ -70,6 +74,15 @@ jobs:
           # com.apple.security.application-groups for SideStore / AltStore / Sideloadly resigning.
           codesign --force --sign - --entitlements JTMBatteryWidget/JTMBatteryWidget.entitlements "$APPEX_PATH"
           codesign --force --sign - --entitlements JTMBatteryApp/JTMBattery.entitlements "$APP_PATH"
+
+          echo "=== Localization bundles verification ==="
+          ls -ld "$APP_PATH"/*.lproj "$APPEX_PATH"/*.lproj
+          for lang in zh-Hans zh-Hant en; do
+            test -f "$APP_PATH/$lang.lproj/InfoPlist.strings"
+            test -f "$APP_PATH/$lang.lproj/Localizable.strings"
+            test -f "$APPEX_PATH/$lang.lproj/InfoPlist.strings"
+            test -f "$APPEX_PATH/$lang.lproj/Localizable.strings"
+          done
 
           echo "=== Embedded entitlements: Widget Extension ==="
           APPEX_ENT=$(codesign -d --entitlements - --xml "$APPEX_PATH" 2>/dev/null)

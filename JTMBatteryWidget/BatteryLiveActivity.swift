@@ -71,7 +71,7 @@ struct BatteryLiveActivityWidget: Widget {
 
                 DynamicIslandExpandedRegion(.center) {
                     if s.isLowBattery {
-                        Text("电量不足 15%")
+                        Text(L("电量不足 15%"))
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(Color.red)
                     } else {

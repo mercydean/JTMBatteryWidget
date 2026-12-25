@@ -1,0 +1,6 @@
+"CFBundleDisplayName" = "电车锂电";
+"CFBundleName" = "电车锂电";
+"NSBluetoothAlwaysUsageDescription" = "用于通过蓝牙连接电动车锂电池保护板并读取实时电量、电压、功率与温度，同步至桌面小组件与灵动岛。";
+"NSBluetoothPeripheralUsageDescription" = "用于连接电动车锂电池蓝牙保护板并同步实时电量到屏幕小组件。";
+"NSLocationWhenInUseUsageDescription" = "用于骑行时记录实时车速与里程，结合耗电积分自动计算各速度段能耗与精准剩余续航。";
+"NSLocationAlwaysAndWhenInUseUsageDescription" = "用于在锁屏骑行期间持续统计里程、各速度区间耗时与每公里耗电（Wh/km），自动校准剩余续航；停车后自动休眠 GPS 省电。";

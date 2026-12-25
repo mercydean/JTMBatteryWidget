@@ -1,0 +1,6 @@
+"CFBundleDisplayName" = "電車鋰電";
+"CFBundleName" = "電車鋰電";
+"NSBluetoothAlwaysUsageDescription" = "用於透過藍牙連接電動車鋰電池保護板並讀取即時電量、電壓、功率與溫度，同步至桌面小工具與動態島。";
+"NSBluetoothPeripheralUsageDescription" = "用於連接電動車鋰電池藍牙保護板並同步即時電量到主畫面小工具。";
+"NSLocationWhenInUseUsageDescription" = "用於騎行時記錄即時車速與里程，結合耗電積分自動計算各速度段能耗與精準剩餘續航。";
+"NSLocationAlwaysAndWhenInUseUsageDescription" = "用於在鎖屏騎行期間持續統計里程、各速度區間耗時與每公里耗電（Wh/km），自動校準剩餘續航；停車後自動休眠 GPS 省電。";

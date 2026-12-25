@@ -229,7 +229,7 @@ struct SummaryTabView: View {
                             if !alerts.isEmpty {
                                 calloutCard(
                                     icon: "exclamationmark.triangle.fill",
-                                    title: "保护板告警",
+                                    title: L("保护板告警"),
                                     message: alerts.joined(separator: "、"),
                                     tint: .red
                                 )
@@ -238,8 +238,8 @@ struct SummaryTabView: View {
                             if let spread = state.packVoltageSpread, spread >= 1.5 {
                                 calloutCard(
                                     icon: "bolt.trianglebadge.exclamationmark.fill",
-                                    title: String(format: "电池压差 %.2f V", spread),
-                                    message: "并联前建议均衡电压",
+                                    title: LF("电池压差 %.2f V", spread),
+                                    message: L("并联前建议均衡电压"),
                                     tint: .orange
                                 )
                             }
@@ -308,10 +308,10 @@ struct SummaryTabView: View {
     private var shortConnectionLabel: String {
         switch bleManager.connectionState {
         case .connected(let t): return t
-        case .connecting: return "自动连接中"
-        case .scanning: return "扫描中"
-        case .disconnected: return "未连接"
-        case .bluetoothUnavailable: return "蓝牙未开启"
+        case .connecting: return L("自动连接中")
+        case .scanning: return L("扫描中")
+        case .disconnected: return L("未连接")
+        case .bluetoothUnavailable: return L("蓝牙未开启")
         }
     }
 
@@ -343,7 +343,9 @@ struct SummaryTabView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     AppleHealthCardHeader(
                         icon: merged.chargeState == .charging ? "bolt.batteryblock.fill" : "battery.100",
-                        title: state.isMultiPack ? "\(bleManager.settings.displayName) · \(state.packs.count)块" : bleManager.settings.displayName,
+                        title: state.isMultiPack
+                            ? LF("%@ · %lld块", bleManager.settings.localizedDisplayName, state.packs.count)
+                            : bleManager.settings.localizedDisplayName,
                         tint: merged.accentColor,
                         trailingText: timeText,
                         showChevron: true
@@ -436,7 +438,7 @@ struct SummaryTabView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     AppleHealthCardHeader(
                         icon: "road.lanes",
-                        title: "预计续航",
+                        title: L("预计续航"),
                         tint: .cyan,
                         trailingText: String(format: "%.1f Wh/km", rate),
                         showChevron: true
@@ -444,7 +446,7 @@ struct SummaryTabView: View {
 
                     HStack(alignment: .bottom) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(rideTelemetry.efficiencyProfile.isCalibrated ? "自学习估算" : "物理模型估算")
+                            Text(rideTelemetry.efficiencyProfile.isCalibrated ? L("自学习估算") : L("物理模型估算"))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             HStack(alignment: .firstTextBaseline, spacing: 4) {
@@ -474,7 +476,7 @@ struct SummaryTabView: View {
                                             .frame(width: 7, height: 7)
                                             .padding(.top, 1)
                                     }
-                                    Text(idx == 0 ? "低" : (idx == 1 ? "中" : "高"))
+                                    Text(idx == 0 ? L("低") : (idx == 1 ? L("中") : L("高")))
                                         .font(.system(size: 9, weight: .medium))
                                         .foregroundStyle(.secondary)
                                 }
@@ -495,14 +497,14 @@ struct SummaryTabView: View {
             VStack(alignment: .leading, spacing: 10) {
                 AppleHealthCardHeader(
                     icon: isCharging ? "bolt.fill" : "waveform.path.ecg",
-                    title: isCharging ? "充电功率" : "实时功率与电压",
+                    title: isCharging ? L("充电功率") : L("实时功率与电压"),
                     tint: .blue,
                     trailingText: String(format: "%.2f V", merged.voltage)
                 )
 
                 HStack(alignment: .bottom) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(String(format: "电流 %+.2f A · %@", merged.current, merged.chargeState.displayText))
+                        Text(LF("电流 %+.2f A · %@", merged.current, merged.chargeState.displayText))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         HStack(alignment: .firstTextBaseline, spacing: 4) {
@@ -547,15 +549,15 @@ struct SummaryTabView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     AppleHealthCardHeader(
                         icon: "thermometer.medium",
-                        title: "温度与循环健康",
+                        title: L("温度与循环健康"),
                         tint: (merged.maxTemperature ?? 25) > 45 ? .red : .orange,
-                        trailingText: "循环 \(merged.cycleCount) 次",
+                        trailingText: LF("循环 %lld 次", merged.cycleCount),
                         showChevron: true
                     )
 
                     HStack(alignment: .bottom) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("\(cellCount) 串电池组 · 最高温度")
+                            Text(LF("%lld 串电池组 · 最高温度", cellCount))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             HStack(alignment: .firstTextBaseline, spacing: 4) {
@@ -601,11 +603,18 @@ struct SummaryTabView: View {
         } label: {
             AppleHealthCard {
                 VStack(alignment: .leading, spacing: 10) {
+                    let trailingStatus: String = {
+                        if let trip {
+                            return RideTripRecord.formatDuration(max(trip.movingSeconds, trip.totalSeconds))
+                        }
+                        return rideTelemetry.hasLocationPermission ? L("GPS 已就绪") : L("点击开启 GPS")
+                    }()
+
                     AppleHealthCardHeader(
                         icon: "figure.outdoor.cycle",
-                        title: isLive ? "本次骑行统计" : "最近骑行",
+                        title: isLive ? L("本次骑行统计") : L("最近骑行"),
                         tint: .teal,
-                        trailingText: trip != nil ? RideTripRecord.formatDuration(max(trip!.movingSeconds, trip!.totalSeconds)) : "点击开启 GPS",
+                        trailingText: trailingStatus,
                         showChevron: true
                     )
 
@@ -620,7 +629,7 @@ struct SummaryTabView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Text(String(format: "耗电 %.1f Wh · %.1f Wh/km", trip.netConsumedWh, trip.whPerKm ?? 0))
+                            Text(LF("耗电 %.1f Wh · %.1f Wh/km", trip.netConsumedWh, trip.whPerKm ?? 0))
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
@@ -661,7 +670,7 @@ struct SummaryTabView: View {
             VStack(alignment: .leading, spacing: 12) {
                 AppleHealthCardHeader(
                     icon: "antenna.radiowaves.left.and.right",
-                    title: "已绑定电池自动连接中",
+                    title: L("已绑定电池自动连接中"),
                     tint: .blue
                 )
                 ForEach(bleManager.settings.boundDevices) { bound in

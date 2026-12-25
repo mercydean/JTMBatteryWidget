@@ -39,7 +39,7 @@ struct BatteriesTabView: View {
                         }
                     }
                 } header: {
-                    Text("已绑定电池（\(bleManager.settings.boundDevices.count)）")
+                    Text(LF("已绑定电池（%lld）", bleManager.settings.boundDevices.count))
                 }
 
                 // 2. 演示电池（当处于演示预览模式且尚未绑定真机时可点入查看 24 串电芯图）
@@ -61,7 +61,7 @@ struct BatteriesTabView: View {
                         AppDisplayNameSettingsView()
                     } label: {
                         LabeledContent {
-                            Text(bleManager.settings.displayName)
+                            Text(bleManager.settings.localizedDisplayName)
                                 .foregroundStyle(.secondary)
                         } label: {
                             Label("电池组名称", systemImage: "tag.fill")
@@ -83,7 +83,7 @@ struct BatteriesTabView: View {
                         WidgetDiagnosticsView()
                     } label: {
                         LabeledContent {
-                            Text(SharedBatteryStore.shared.hasAnySharedChannel ? "正常" : "异常")
+                            Text(SharedBatteryStore.shared.hasAnySharedChannel ? L("正常") : L("异常"))
                                 .foregroundStyle(SharedBatteryStore.shared.hasAnySharedChannel ? Color.green : Color.orange)
                         } label: {
                             Label("小组件与共享容器", systemImage: "apps.iphone")
@@ -94,7 +94,7 @@ struct BatteriesTabView: View {
                         DebugAndTraceWorkbenchView()
                     } label: {
                         LabeledContent {
-                            Text(traceStore.isTraceRecordingEnabled ? "录制中 · \(traceStore.entries.count)" : "\(traceStore.entries.count) 条")
+                            Text(traceStore.isTraceRecordingEnabled ? LF("录制中 · %lld", traceStore.entries.count) : LF("%lld 条", traceStore.entries.count))
                                 .foregroundStyle(traceStore.isTraceRecordingEnabled ? Color.indigo : Color.secondary)
                         } label: {
                             Label("灵动岛、报警与 Trace 调试", systemImage: "ladybug.fill")
@@ -166,7 +166,7 @@ struct BatteriesTabView: View {
                 }
 
                 if let rssi, liveState == .connected {
-                    Text("蓝牙信号 \(rssi) dBm · \(liveState.displayText)")
+                    Text(LF("蓝牙信号 %lld dBm · %@", rssi, liveState.displayText))
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
@@ -182,7 +182,7 @@ struct BatteriesTabView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(pack.displayName)
                     .font(.body.weight(.semibold))
-                Text(String(format: "%.1f%% · %.2fV · %.1f/%.0fAh · %d串", snap.displayPreciseSOC, snap.voltage, snap.remainingAh, snap.nominalAh, snap.cellVoltages.count))
+                Text(LF("%.1f%% · %.2fV · %.1f/%.0fAh · %lld串", snap.displayPreciseSOC, snap.voltage, snap.remainingAh, snap.nominalAh, snap.cellVoltages.count))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -225,7 +225,7 @@ struct PackDetailView: View {
                                 icon: "battery.100",
                                 title: pack.displayName,
                                 tint: snap.accentColor,
-                                trailingText: snap.isDemoData ? "演示数据" : liveState.displayText
+                                trailingText: snap.isDemoData ? L("演示数据") : liveState.displayText
                             )
 
                             HStack(alignment: .lastTextBaseline) {
@@ -250,12 +250,12 @@ struct PackDetailView: View {
 
                             let cols = [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())]
                             LazyVGrid(columns: cols, alignment: .leading, spacing: 10) {
-                                miniKV("剩余容量", String(format: "%.2f/%.0fAh", snap.remainingAh, snap.nominalAh))
-                                miniKV("最高温度", snap.maxTemperature.map { String(format: "%.1f°C", $0) } ?? "--")
-                                miniKV("循环次数", "\(snap.cycleCount) 次")
-                                miniKV("充电 MOS", snap.chargeMosOn ? "开启" : "关闭")
-                                miniKV("放电 MOS", snap.dischargeMosOn ? "开启" : "关闭")
-                                miniKV("蓝牙信号", bleManager.rssi(for: packID).map { "\($0) dBm" } ?? "--")
+                                miniKV(L("剩余容量"), String(format: "%.2f/%.0fAh", snap.remainingAh, snap.nominalAh))
+                                miniKV(L("最高温度"), snap.maxTemperature.map { String(format: "%.1f°C", $0) } ?? "--")
+                                miniKV(L("循环次数"), LF("%lld 次", snap.cycleCount))
+                                miniKV(L("充电 MOS"), snap.chargeMosOn ? L("开启") : L("关闭"))
+                                miniKV(L("放电 MOS"), snap.dischargeMosOn ? L("开启") : L("关闭"))
+                                miniKV(L("蓝牙信号"), bleManager.rssi(for: packID).map { "\($0) dBm" } ?? "--")
                             }
                         }
                     }
@@ -267,9 +267,9 @@ struct PackDetailView: View {
                 } else {
                     AppleHealthCard {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text(boundDevice?.displayLabel ?? "电池")
+                            Text(boundDevice?.displayLabel ?? L("电池"))
                                 .font(.headline)
-                            Text("当前状态：\(bleManager.connectionState(for: packID).displayText)，靠近电池后会自动同步完整电芯数据。")
+                            Text(LF("当前状态：%@，靠近电池后会自动同步完整电芯数据。", bleManager.connectionState(for: packID).displayText))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -299,7 +299,7 @@ struct PackDetailView: View {
                                         bleManager.reconnectDevice(idString: packID)
                                     }
                                 } label: {
-                                    Label(isOnline ? "断开" : "立即重连", systemImage: isOnline ? "bolt.slash" : "arrow.clockwise")
+                                    Label(isOnline ? L("断开") : L("立即重连"), systemImage: isOnline ? "bolt.slash" : "arrow.clockwise")
                                         .frame(maxWidth: .infinity)
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -322,7 +322,7 @@ struct PackDetailView: View {
             .padding(16)
         }
         .background(Color(.systemGroupedBackground))
-        .navigationTitle(boundDevice?.displayLabel ?? packRecord?.displayName ?? "电池详情")
+        .navigationTitle(boundDevice?.displayLabel ?? packRecord?.displayName ?? L("电池详情"))
         .navigationBarTitleDisplayMode(.inline)
         .alert("重命名电池", isPresented: $showRenameAlert) {
             TextField("例如：电池1 / 主电", text: $aliasDraft)
@@ -347,15 +347,15 @@ struct PackDetailView: View {
             VStack(alignment: .leading, spacing: 12) {
                 AppleHealthCardHeader(
                     icon: "chart.bar.xaxis",
-                    title: "单体电芯电压（\(snap.cellVoltages.count) 串）",
+                    title: LF("单体电芯电压（%lld 串）", snap.cellVoltages.count),
                     tint: .blue,
-                    trailingText: "压差 \(diffMv) mV"
+                    trailingText: LF("压差 %lld mV", diffMv)
                 )
 
                 HStack(spacing: 16) {
-                    miniKV("最高单体", String(format: "%.3f V", maxV))
-                    miniKV("平均单体", String(format: "%.3f V", avgV))
-                    miniKV("最低单体", String(format: "%.3f V", minV))
+                    miniKV(L("最高单体"), String(format: "%.3f V", maxV))
+                    miniKV(L("平均单体"), String(format: "%.3f V", avgV))
+                    miniKV(L("最低单体"), String(format: "%.3f V", minV))
                 }
 
                 Chart {
@@ -392,7 +392,7 @@ struct PackDetailView: View {
                     }
                 } label: {
                     HStack {
-                        Text(showAllCellsGrid ? "收起各串精确数值" : "展开全部 \(snap.cellVoltages.count) 串数值")
+                        Text(showAllCellsGrid ? L("收起各串精确数值") : LF("展开全部 %lld 串数值", snap.cellVoltages.count))
                             .font(.caption.weight(.semibold))
                         Spacer()
                         Image(systemName: showAllCellsGrid ? "chevron.up" : "chevron.down")
@@ -455,7 +455,7 @@ struct BLEScannerSheet: View {
         NavigationStack {
             List {
                 if !bleManager.settings.boundDevices.isEmpty {
-                    Section("已绑定电池（\(bleManager.settings.boundDevices.count) 块，自动保持连接）") {
+                    Section(LF("已绑定电池（%lld 块，自动保持连接）", bleManager.settings.boundDevices.count)) {
                         ForEach(bleManager.settings.boundDevices) { bound in
                             let state = bleManager.connectionState(for: bound.id)
                             HStack {
@@ -484,7 +484,7 @@ struct BLEScannerSheet: View {
                     Toggle("仅显示蓝牙保护板", isOn: $onlyLikelyBMS)
                 }
 
-                Section("周边蓝牙设备（\(filteredDevices.count)）") {
+                Section(LF("周边蓝牙设备（%lld）", filteredDevices.count)) {
                     if filteredDevices.isEmpty {
                         HStack {
                             ProgressView()
@@ -507,7 +507,7 @@ struct BLEScannerSheet: View {
                                                 .font(.body.weight(.medium))
                                                 .foregroundStyle(.primary)
                                             if bound {
-                                                Text(state == .connected ? "已连接" : "已绑定")
+                                                Text(state == .connected ? L("已连接") : L("已绑定"))
                                                     .font(.caption2.weight(.semibold))
                                                     .foregroundStyle(.white)
                                                     .padding(.horizontal, 6)
@@ -621,11 +621,11 @@ struct WidgetDiagnosticsView: View {
         Form {
             Section("跨进程共享通道状态") {
                 LabeledContent("总状态", value: store.sharedChannelSummary)
-                LabeledContent("App Group", value: store.isUsingSharedContainer ? "正常" : "不可用")
+                LabeledContent("App Group", value: store.isUsingSharedContainer ? L("正常") : L("不可用"))
                 Text("Group ID: \(store.activeAppGroupID)")
                     .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)
-                LabeledContent("Keychain 共享", value: store.isUsingSharedKeychain ? "正常" : "不可用 (\(store.keychainProbeStatus))")
+                LabeledContent("Keychain 共享", value: store.isUsingSharedKeychain ? L("正常") : LF("不可用 (%lld)", Int(store.keychainProbeStatus)))
                 if let kc = store.activeKeychainGroup {
                     Text("KC Group: \(kc)")
                         .font(.caption2.monospaced())
@@ -682,8 +682,8 @@ struct DebugAndTraceWorkbenchView: View {
         List {
             // 1. 灵动岛与锁屏实时活动
             Section {
-                LabeledContent("运行状态", value: liveActivity.isRunning ? "运行中" : "未启动")
-                LabeledContent("系统实时活动权限", value: liveActivity.areActivitiesEnabled ? "已开启" : "已关闭")
+                LabeledContent("运行状态", value: liveActivity.isRunning ? L("运行中") : L("未启动"))
+                LabeledContent("系统实时活动权限", value: liveActivity.areActivitiesEnabled ? L("已开启") : L("已关闭"))
                 Text(liveActivity.lastStatusMessage)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -691,7 +691,7 @@ struct DebugAndTraceWorkbenchView: View {
                 Toggle("连接电池自动开启灵动岛", isOn: $traceStore.autoStartLiveActivity)
 
                 HStack(spacing: 12) {
-                    Button(liveActivity.isRunning ? "立即刷新灵动岛" : "立即开启灵动岛") {
+                    Button(liveActivity.isRunning ? L("立即刷新灵动岛") : L("立即开启灵动岛")) {
                         if bleManager.multiState == nil {
                             bleManager.applyDemoDualSnapshot(soc1: 88, soc2: 84, charging: false)
                         }
@@ -740,7 +740,7 @@ struct DebugAndTraceWorkbenchView: View {
                 }
 
                 if let last = alertManager.lastAlertDescription {
-                    Text("最近触发：\(last)")
+                    Text(LF("最近触发：%@", last))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -778,7 +778,7 @@ struct DebugAndTraceWorkbenchView: View {
             // 4. Trace 导出与分类过滤
             Section {
                 HStack(spacing: 12) {
-                    Button(copiedToast ? "已复制 Trace" : "复制当前 Trace") {
+                    Button(copiedToast ? L("已复制 Trace") : L("复制当前 Trace")) {
                         UIPasteboard.general.string = traceStore.formattedClipboardDump(filter: selectedCategory)
                         copiedToast = true
                         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedToast = false }
@@ -795,7 +795,7 @@ struct DebugAndTraceWorkbenchView: View {
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        filterChip(title: "全部", category: nil)
+                        filterChip(title: L("全部"), category: nil)
                         ForEach(TraceCategory.allCases) { cat in
                             filterChip(title: cat.rawValue, category: cat)
                         }
@@ -813,14 +813,14 @@ struct DebugAndTraceWorkbenchView: View {
                     Spacer()
 
                     let fileCount = traceStore.listTraceFiles().count
-                    Button("清理落盘文件（\(fileCount)）", role: .destructive) {
+                    Button(LF("清理落盘文件（%lld）", fileCount), role: .destructive) {
                         traceStore.deleteAllTraceFiles()
                     }
                     .font(.caption)
                     .buttonStyle(.borderless)
                 }
             } header: {
-                Text("Trace 导出与筛选（共 \(filteredEntries.count) 条）")
+                Text(LF("Trace 导出与筛选（共 %lld 条）", filteredEntries.count))
             }
 
             // 5. 毫秒级 Trace 实时流
@@ -869,12 +869,12 @@ struct DebugAndTraceWorkbenchView: View {
 
     private var notificationAuthText: String {
         switch alertManager.authorizationStatus {
-        case .authorized: return "已允许"
-        case .provisional: return "临时允许"
-        case .denied: return "已拒绝（请去设置开启）"
-        case .ephemeral: return "临时"
-        case .notDetermined: return "未请求"
-        @unknown default: return "未知"
+        case .authorized: return L("已允许")
+        case .provisional: return L("临时允许")
+        case .denied: return L("已拒绝（请去设置开启）")
+        case .ephemeral: return L("临时")
+        case .notDetermined: return L("未请求")
+        @unknown default: return L("未知")
         }
     }
 

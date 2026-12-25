@@ -11,6 +11,7 @@ struct RideTabView: View {
         case energy = "耗电"
         case distance = "里程"
         var id: String { rawValue }
+        var localizedTitle: String { L(rawValue) }
     }
 
     @State private var selectedMetric: BandChartMetric = .duration
@@ -69,11 +70,11 @@ struct RideTabView: View {
             VStack(alignment: .leading, spacing: 14) {
                 AppleHealthCardHeader(
                     icon: "speedometer",
-                    title: isShowingLiveTrip ? "实时骑行仪表" : "骑行待命",
+                    title: isShowingLiveTrip ? L("实时骑行仪表") : L("骑行待命"),
                     tint: .teal,
                     trailingText: rideTelemetry.isTrackingGPS
-                        ? (rideTelemetry.gpsAccuracyMeters.map { String(format: "GPS ±%.0fm", $0) } ?? "GPS 追踪中")
-                        : (rideTelemetry.hasLocationPermission ? "骑行自动启动" : "未授权定位")
+                        ? (rideTelemetry.gpsAccuracyMeters.map { String(format: "GPS ±%.0fm", $0) } ?? L("GPS 追踪中"))
+                        : (rideTelemetry.hasLocationPermission ? L("骑行自动启动") : L("未授权定位"))
                 )
 
                 HStack(alignment: .lastTextBaseline) {
@@ -94,7 +95,7 @@ struct RideTabView: View {
                             Text("按当前功率可骑")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
-                            Text("约 \(mins) 分钟")
+                            Text(LF("约 %lld 分钟", mins))
                                 .font(.headline.weight(.bold).monospacedDigit())
                                 .foregroundStyle(.teal)
                         }
@@ -113,12 +114,12 @@ struct RideTabView: View {
 
                     let cols = [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())]
                     LazyVGrid(columns: cols, alignment: .leading, spacing: 12) {
-                        tripStat(label: "行驶里程", value: String(format: "%.2f km", trip.distanceKm))
-                        tripStat(label: "骑行时长", value: RideTripRecord.formatDuration(max(trip.movingSeconds, trip.totalSeconds)))
-                        tripStat(label: "均速 / 极速", value: String(format: "%.1f / %.0f", trip.avgSpeedKmh, trip.maxSpeedKmh))
-                        tripStat(label: "实耗能量", value: String(format: "%.1f Wh", trip.netConsumedWh))
-                        tripStat(label: "耗电 Ah / %", value: String(format: "%.2fAh · %.1f%%", trip.consumedAh, trip.socUsed))
-                        tripStat(label: "平均能耗", value: trip.whPerKm.map { String(format: "%.1f Wh/km", $0) } ?? "--")
+                        tripStat(label: L("行驶里程"), value: String(format: "%.2f km", trip.distanceKm))
+                        tripStat(label: L("骑行时长"), value: RideTripRecord.formatDuration(max(trip.movingSeconds, trip.totalSeconds)))
+                        tripStat(label: L("均速 / 极速"), value: String(format: "%.1f / %.0f", trip.avgSpeedKmh, trip.maxSpeedKmh))
+                        tripStat(label: L("实耗能量"), value: String(format: "%.1f Wh", trip.netConsumedWh))
+                        tripStat(label: L("耗电 Ah / %"), value: String(format: "%.2fAh · %.1f%%", trip.consumedAh, trip.socUsed))
+                        tripStat(label: L("平均能耗"), value: trip.whPerKm.map { String(format: "%.1f Wh/km", $0) } ?? "--")
                     }
                 }
             }
@@ -150,14 +151,14 @@ struct RideTabView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     AppleHealthCardHeader(
                         icon: "chart.bar.fill",
-                        title: "各速度段耗时与耗电",
+                        title: L("各速度段耗时与耗电"),
                         tint: .blue,
-                        trailingText: displayedTrip != nil ? (isShowingLiveTrip ? "本次行程" : "上次行程") : nil
+                        trailingText: displayedTrip != nil ? (isShowingLiveTrip ? L("本次行程") : L("上次行程")) : nil
                     )
 
                     Picker("图表维度", selection: $selectedMetric) {
                         ForEach(BandChartMetric.allCases) { metric in
-                            Text(metric.rawValue).tag(metric)
+                            Text(metric.localizedTitle).tag(metric)
                         }
                     }
                     .pickerStyle(.segmented)
@@ -187,9 +188,9 @@ struct RideTabView: View {
             VStack(alignment: .leading, spacing: 12) {
                 AppleHealthCardHeader(
                     icon: "brain.head.profile",
-                    title: "自学习续航模型",
+                    title: L("自学习续航模型"),
                     tint: .indigo,
-                    trailingText: profile.isCalibrated ? "已校准" : "待采样"
+                    trailingText: profile.isCalibrated ? L("已校准") : L("待采样")
                 )
 
                 HStack(spacing: 16) {
@@ -221,7 +222,7 @@ struct RideTabView: View {
                     Spacer()
                 }
 
-                Text("已采样 \(String(format: "%.1f", profile.totalTrackedKm)) km")
+                Text(LF("已采样 %.1f km", profile.totalTrackedKm))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -266,7 +267,7 @@ struct RideTabView: View {
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
                                         }
-                                        Text("\(trip.startedAt.formatted(.dateTime.month().day().hour().minute())) · 耗电 \(String(format: "%.1f", trip.netConsumedWh)) Wh")
+                                        Text(LF("%@ · 耗电 %.1f Wh", trip.startedAt.formatted(.dateTime.month().day().hour().minute()), trip.netConsumedWh))
                                             .font(.caption2.monospacedDigit())
                                             .foregroundStyle(.secondary)
                                     }
@@ -332,7 +333,7 @@ struct SpeedBandBarChartView: View {
 
     private var unitLabel: String {
         switch metric {
-        case .duration: return "分钟"
+        case .duration: return L("分钟")
         case .energy: return "Wh"
         case .distance: return "km"
         }
@@ -424,22 +425,22 @@ struct TripDetailView: View {
                         )
                         let cols = [GridItem(.flexible()), GridItem(.flexible())]
                         LazyVGrid(columns: cols, alignment: .leading, spacing: 12) {
-                            detailPair("行驶里程", String(format: "%.2f km", trip.distanceKm))
-                            detailPair("骑行时长", RideTripRecord.formatDuration(max(trip.movingSeconds, trip.totalSeconds)))
-                            detailPair("平均 / 极速", String(format: "%.1f / %.1f km/h", trip.avgSpeedKmh, trip.maxSpeedKmh))
-                            detailPair("平均能耗", trip.whPerKm.map { String(format: "%.1f Wh/km", $0) } ?? "--")
-                            detailPair("消耗能量", String(format: "%.1f Wh", trip.netConsumedWh))
-                            detailPair("消耗电量", String(format: "%.2f Ah (%.1f%%)", trip.consumedAh, trip.socUsed))
+                            detailPair(L("行驶里程"), String(format: "%.2f km", trip.distanceKm))
+                            detailPair(L("骑行时长"), RideTripRecord.formatDuration(max(trip.movingSeconds, trip.totalSeconds)))
+                            detailPair(L("平均 / 极速"), String(format: "%.1f / %.1f km/h", trip.avgSpeedKmh, trip.maxSpeedKmh))
+                            detailPair(L("平均能耗"), trip.whPerKm.map { String(format: "%.1f Wh/km", $0) } ?? "--")
+                            detailPair(L("消耗能量"), String(format: "%.1f Wh", trip.netConsumedWh))
+                            detailPair(L("消耗电量"), String(format: "%.2f Ah (%.1f%%)", trip.consumedAh, trip.socUsed))
                         }
                     }
                 }
 
                 AppleHealthCard {
                     VStack(alignment: .leading, spacing: 14) {
-                        AppleHealthCardHeader(icon: "chart.bar.fill", title: "分速度段明细", tint: .blue)
+                        AppleHealthCardHeader(icon: "chart.bar.fill", title: L("分速度段明细"), tint: .blue)
                         Picker("图表维度", selection: $selectedMetric) {
                             ForEach(RideTabView.BandChartMetric.allCases) { metric in
-                                Text(metric.rawValue).tag(metric)
+                                Text(metric.localizedTitle).tag(metric)
                             }
                         }
                         .pickerStyle(.segmented)

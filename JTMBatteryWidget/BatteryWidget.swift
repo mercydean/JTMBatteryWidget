@@ -69,8 +69,8 @@ struct JTMBatteryWidget: Widget {
             BatteryWidgetEntryView(entry: entry)
                 .widgetURL(URL(string: "jtmbattery://refresh"))
         }
-        .configurationDisplayName("锂电池电量")
-        .description("采用 Apple 原生电池样式，实时显示双电池精准合并电量与 GPS 自学习续航。")
+        .configurationDisplayName("电车锂电")
+        .description("实时显示电动车双电池合并电量与 GPS 自学习续航。")
         .supportedFamilies([
             .systemSmall,
             .systemMedium,
@@ -118,13 +118,13 @@ private struct SmallHomeBatteryView: View {
                         Image(systemName: snap.chargeState == .charging ? "bolt.batteryblock.fill" : "battery.100")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(snap.accentColor)
-                        Text(entry.settings.displayName)
+                        Text(entry.settings.localizedDisplayName)
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                         Spacer(minLength: 0)
                         if entry.packs.count >= 2 {
-                            Text("\(entry.packs.count)电")
+                            Text(LF("%lld电", entry.packs.count))
                                 .font(.system(size: 9, weight: .semibold))
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 5)
@@ -200,12 +200,12 @@ private struct SmallHomeBatteryView: View {
                         .font(.title2)
                         .foregroundStyle(entry.hasSharedChannel ? Color.green : Color.orange)
                     Spacer()
-                    Text(entry.settings.displayName)
+                    Text(entry.settings.localizedDisplayName)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
                     Text(entry.hasSharedChannel
-                         ? "轻点打开 App 同步电量"
-                         : "共享容器未就绪，请查看诊断")
+                         ? L("轻点打开 App 同步电量")
+                         : L("共享容器未就绪，请查看诊断"))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -258,7 +258,7 @@ private struct MediumHomeBatteryView: View {
                     // 右侧清晰数据层级
                     VStack(alignment: .leading, spacing: 7) {
                         HStack {
-                            Text(entry.settings.displayName)
+                            Text(entry.settings.localizedDisplayName)
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
@@ -293,22 +293,22 @@ private struct MediumHomeBatteryView: View {
                         }
 
                         HStack(spacing: 12) {
-                            widgetMetric(label: "电压", value: String(format: "%.1fV", snap.voltage))
-                            widgetMetric(label: "电流", value: String(format: "%+.1fA", snap.current))
+                            widgetMetric(label: L("电压"), value: String(format: "%.1fV", snap.voltage))
+                            widgetMetric(label: L("电流"), value: String(format: "%+.1fA", snap.current))
                         }
 
                         HStack(spacing: 12) {
-                            widgetMetric(label: "剩余能量", value: String(format: "%.0fWh", remWh))
+                            widgetMetric(label: L("剩余能量"), value: String(format: "%.0fWh", remWh))
                             widgetMetric(
-                                label: "实测能耗",
+                                label: L("实测能耗"),
                                 value: fg.map { String(format: "%.1fWh/km", $0.effectiveWhPerKm) } ?? String(format: "%.1fAh", snap.remainingAh)
                             )
                         }
 
                         HStack(spacing: 4) {
-                            Text("同步于 \(snap.updatedAt.formatted(.dateTime.hour().minute()))")
+                            Text(LF("同步于 %@", snap.updatedAt.formatted(.dateTime.hour().minute())))
                             if let trip = fg?.activeTrip, trip.distanceKm >= 0.1 {
-                                Text("· 本次 \(String(format: "%.1fkm", trip.distanceKm))")
+                                Text(LF("· 本次 %.1fkm", trip.distanceKm))
                             }
                         }
                         .font(.system(size: 10))
@@ -322,17 +322,17 @@ private struct MediumHomeBatteryView: View {
                         .font(.largeTitle)
                         .foregroundStyle(entry.hasSharedChannel ? Color.green : Color.orange)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(entry.settings.displayName)
+                        Text(entry.settings.localizedDisplayName)
                             .font(.headline)
                             .foregroundStyle(.primary)
                         Text(entry.hasSharedChannel
-                             ? "双电池合并电量 · GPS 自学习续航"
-                             : "未检测到 App Group / Keychain 共享容器")
+                             ? L("双电池合并电量 · GPS 自学习续航")
+                             : L("未检测到 App Group / Keychain 共享容器"))
                             .font(.caption)
                             .foregroundStyle(entry.hasSharedChannel ? Color.secondary : Color.orange)
                         Text(entry.hasSharedChannel
-                             ? "轻点打开 App 同步蓝牙电量"
-                             : "请前往 App「电池 → 小组件与共享容器」排查")
+                             ? L("轻点打开 App 同步蓝牙电量")
+                             : L("请前往 App「电池 → 小组件与共享容器」排查"))
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
                     }
@@ -399,7 +399,7 @@ private struct LockScreenRectangularView: View {
                     HStack(spacing: 4) {
                         Image(systemName: snap.chargeState == .charging ? "bolt.fill" : "battery.100")
                             .font(.caption2.weight(.bold))
-                        Text(entry.settings.displayName)
+                        Text(entry.settings.localizedDisplayName)
                             .font(.caption2.weight(.semibold))
                             .lineLimit(1)
                         Spacer()
@@ -423,9 +423,9 @@ private struct LockScreenRectangularView: View {
                 }
             } else {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(entry.settings.displayName)
+                    Text(entry.settings.localizedDisplayName)
                         .font(.caption.weight(.semibold))
-                    Text(entry.hasSharedChannel ? "轻点同步蓝牙电量" : "共享容器未就绪")
+                    Text(entry.hasSharedChannel ? L("轻点同步蓝牙电量") : L("共享容器未就绪"))
                         .font(.caption2)
                         .opacity(0.8)
                 }
@@ -444,7 +444,7 @@ private struct LockScreenInlineView: View {
         Group {
             if let snap = entry.snapshot {
                 let icon = snap.chargeState == .charging ? "bolt.fill" : "battery.100"
-                let prefix = entry.packs.count >= 2 ? "双电" : "电池"
+                let prefix = entry.packs.count >= 2 ? L("双电") : L("电池")
                 Label("\(prefix) \(Int(entry.preciseSOC.rounded()))% · ≈\(entry.autoRangeKm)km", systemImage: icon)
             } else {
                 Label("电池未同步", systemImage: "bolt.batteryblock")

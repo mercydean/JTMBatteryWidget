@@ -42,13 +42,13 @@ final class SharedBatteryStore {
     var sharedChannelSummary: String {
         switch (isUsingSharedContainer, isUsingSharedKeychain) {
         case (true, true):
-            return "App Group + Keychain 双通道正常"
+            return L("App Group + Keychain 双通道正常")
         case (true, false):
-            return "App Group 共享正常"
+            return L("App Group 共享正常")
         case (false, true):
-            return "Keychain 共享正常（免 App Group 降级通道）"
+            return L("Keychain 共享正常（免 App Group 降级通道）")
         case (false, false):
-            return "未检测到跨进程共享容器（仅本地沙盒）"
+            return L("未检测到跨进程共享容器（仅本地沙盒）")
         }
     }
 

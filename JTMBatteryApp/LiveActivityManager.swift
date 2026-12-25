@@ -6,11 +6,11 @@ import Foundation
 /// 关键机制：
 /// 1. 蓝牙连接且 App 在前台时自动启动灵动岛（iOS 规定仅前台可发起 Activity.request）；
 /// 2. 切入后台后保持灵动岛常驻，每当蓝牙/GPS 在后台唤醒时通过 activity.update 实时推送最新电量、剩余里程与功率；
-/// 3. 全部电池离线超过 10 分钟后自动结束灵动岛避免长期占用；手动测试/开关随时可用。
+/// 3. 离开车辆全部电池蓝牙断开（宽限 8 秒防射频瞬断抖动）后立即关闭灵动岛与锁屏实时活动；手动开关随时可用。
 final class LiveActivityManager: ObservableObject {
     @Published private(set) var isRunning: Bool = false
     @Published private(set) var areActivitiesEnabled: Bool = false
-    @Published private(set) var lastStatusMessage: String = "未启动"
+    @Published private(set) var lastStatusMessage: String = L("未启动")
 
     private var currentActivity: Activity<BatteryLiveActivityAttributes>?
     private var lastUpdateSentAt: Date = .distantPast
@@ -78,16 +78,12 @@ final class LiveActivityManager: ObservableObject {
             updatedAt: Date()
         )
 
-        // 若有电池在线，取消断连自动结束倒计时；若全断连且灵动岛开着，10 分钟后自动收起
+        // 若有电池在线，取消断连自动结束倒计时；若全部电池断开（离开车辆），8 秒防抖后自动关闭灵动岛与锁屏实时活动
         if isAnyPackConnected || multiState.isDemoData {
             disconnectAutoEndWork?.cancel()
             disconnectAutoEndWork = nil
-        } else if isRunning && disconnectAutoEndWork == nil {
-            let work = DispatchWorkItem { [weak self] in
-                self?.stopAll(reason: "电池已离线超 10 分钟，自动结束灵动岛")
-            }
-            disconnectAutoEndWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 600.0, execute: work)
+        } else {
+            scheduleDisconnectAutoEnd(graceSeconds: 8.0, reason: "离开车辆蓝牙已断开，自动关闭灵动岛")
         }
 
         // 1. 若灵动岛已在运行 -> 前台与后台均可直接更新！
@@ -121,7 +117,38 @@ final class LiveActivityManager: ObservableObject {
         startActivity(displayName: displayName, state: contentState)
     }
 
+    /// 全部已绑定电池断开时调用：若 8 秒内未重连成功则自动关闭灵动岛和锁屏实时活动（兼容后台短唤醒窗口）
+    func scheduleDisconnectAutoEnd(graceSeconds: TimeInterval = 8.0, reason: String = "离开车辆蓝牙已断开，自动关闭灵动岛") {
+        let hasLive = isRunning || !Activity<BatteryLiveActivityAttributes>.activities.isEmpty
+        guard hasLive else { return }
+        if graceSeconds <= 0.1 {
+            stopAll(reason: reason)
+            return
+        }
+        guard disconnectAutoEndWork == nil else { return }
+        trace.record(.liveActivity, level: .info, "全部电池已断开，\(Int(graceSeconds))s 后若未重连将自动关闭灵动岛")
+        let work = DispatchWorkItem { [weak self] in
+            self?.stopAll(reason: reason)
+        }
+        disconnectAutoEndWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + graceSeconds, execute: work)
+    }
+
+    func cancelDisconnectAutoEnd() {
+        if disconnectAutoEndWork != nil {
+            disconnectAutoEndWork?.cancel()
+            disconnectAutoEndWork = nil
+        }
+    }
+
     func handleReturnToForeground(multiState: MultiBatteryState?, displayName: String, isAnyPackConnected: Bool) {
+        if !isAnyPackConnected && multiState?.isDemoData != true {
+            if isRunning || !Activity<BatteryLiveActivityAttributes>.activities.isEmpty {
+                scheduleDisconnectAutoEnd(graceSeconds: 6.0, reason: "回到前台且蓝牙未连接，自动关闭灵动岛")
+            }
+            return
+        }
+        cancelDisconnectAutoEnd()
         if pendingStartOnForeground || (trace.autoStartLiveActivity && isAnyPackConnected && !isRunning) {
             pendingStartOnForeground = false
             sync(
