@@ -132,6 +132,7 @@ struct ContentView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(cardBG, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .animation(.easeInOut(duration: 0.25), value: bleManager.connectionState)
     }
 
     private var statusDotColor: Color {
@@ -410,6 +411,11 @@ struct ContentView: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(statusColor.opacity(0.14), in: Capsule())
+                    if !isDemo, liveState == .connected, let rssi = bleManager.rssi(for: pack.id) {
+                        Text("\(rssi) dBm")
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 Spacer()
                 Text("\(snap.soc)%")

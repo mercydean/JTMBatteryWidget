@@ -179,6 +179,8 @@ struct BoundBatteryDevice: Codable, Identifiable, Equatable {
     var name: String
     /// 用户自定义别名（例如 电池1 / 主电）
     var alias: String? = nil
+    /// 已发现的嘉佰达主服务 UUID（如 FF00 / FFE0），下次重连定向发现可提速 3~5 倍
+    var preferredServiceUUID: String? = nil
     /// 绑定时间
     var addedAt: Date = Date()
 
