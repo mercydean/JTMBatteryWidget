@@ -5,5 +5,6 @@ import WidgetKit
 struct JTMBatteryWidgetBundle: WidgetBundle {
     var body: some Widget {
         JTMBatteryWidget()
+        BatteryLiveActivityWidget()
     }
 }

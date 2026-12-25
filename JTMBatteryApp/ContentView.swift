@@ -144,6 +144,7 @@ struct ContentView: View {
 struct SummaryTabView: View {
     @EnvironmentObject private var bleManager: BLEBatteryManager
     @EnvironmentObject private var rideTelemetry: RideTelemetryManager
+    @EnvironmentObject private var liveActivity: LiveActivityManager
     @Binding var selectedTab: Int
 
     @State private var showScannerSheet = false
@@ -258,6 +259,27 @@ struct SummaryTabView: View {
                             .foregroundStyle(.green)
                         Text(String(format: "%.1f km/h", rideTelemetry.currentSpeedKmh))
                             .font(.footnote.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.primary)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .adaptiveGlassCapsule(interactive: true)
+                }
+                .buttonStyle(.plain)
+            } else if bleManager.multiState != nil {
+                Button {
+                    if liveActivity.isRunning {
+                        bleManager.stopLiveActivityManually()
+                    } else {
+                        bleManager.startLiveActivityManually()
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: liveActivity.isRunning ? "platter.filled.top.iphone" : "platter.top.iphone")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(liveActivity.isRunning ? Color.indigo : Color.secondary)
+                        Text(liveActivity.isRunning ? "灵动岛运行中" : "开启灵动岛")
+                            .font(.footnote.weight(.medium))
                             .foregroundStyle(.primary)
                     }
                     .padding(.horizontal, 11)

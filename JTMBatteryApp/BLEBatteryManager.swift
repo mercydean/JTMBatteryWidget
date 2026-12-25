@@ -162,6 +162,12 @@ final class BLEBatteryManager: NSObject, ObservableObject {
     let fuelGauge = SoftwareFuelGauge()
     /// GPS 骑行记录、速度段能耗分析与自学习续航引擎
     let rideTelemetry = RideTelemetryManager()
+    /// 灵动岛与锁屏实时活动管理器
+    let liveActivity = LiveActivityManager()
+    /// 15% 低电量紧急报警通知管理器
+    let alertManager = BatteryAlertManager()
+    /// 调试选项与毫秒级 Trace 存储
+    let traceStore = DiagnosticTraceStore.shared
 
     /// 兼容视图读取合并后的总快照
     var snapshot: BatterySnapshot? {
@@ -504,6 +510,33 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         log("已保存设置并通知小组件刷新")
     }
 
+    /// 调试动作：手动开启或关闭灵动岛实时活动
+    func startLiveActivityManually() {
+        let anyOnline = settings.boundDevices.contains { packConnectionStates[$0.id] == .connected }
+        liveActivity.sync(
+            multiState: multiState,
+            displayName: settings.displayName,
+            isAnyPackConnected: anyOnline,
+            isInForeground: true,
+            forceStart: true
+        )
+    }
+
+    func stopLiveActivityManually() {
+        liveActivity.stopAll(reason: "用户在调试或首页手动关闭")
+    }
+
+    func forceReconnectAllForDebug() {
+        traceStore.record(.ble, level: .warn, "调试触发：强制重置全部已绑定电池连接")
+        for bound in settings.boundDevices {
+            guard let uuid = UUID(uuidString: bound.id) else { continue }
+            if let p = sessions[uuid]?.peripheral, p.state == .connected {
+                centralManager.cancelPeripheralConnection(p)
+            }
+        }
+        connectAllBoundDevices(reason: "调试强制重连")
+    }
+
     func applyDemoSnapshot(soc: Int = 86, charging: Bool = false) {
         let single = BatterySnapshot.demoSample(soc: soc, charging: charging)
         let record = BatteryPackRecord(
@@ -516,7 +549,13 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         self.multiState = state
         SharedBatteryStore.shared.saveMultiState(state)
         forceReloadWidgets(reason: "写入单电演示数据")
-        log("已写入单电演示数据 (SOC \(soc)%, 充电:\(charging)) 并刷新小组件")
+        liveActivity.sync(
+            multiState: state,
+            displayName: settings.displayName,
+            isAnyPackConnected: true,
+            isInForeground: isInForeground
+        )
+        log("已写入单电演示数据 (SOC \(soc)%, 充电:\(charging)) 并刷新小组件与灵动岛")
     }
 
     func applyDemoDualSnapshot(soc1: Int = 88, soc2: Int = 84, charging: Bool = false) {
@@ -524,16 +563,28 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         self.multiState = state
         SharedBatteryStore.shared.saveMultiState(state)
         forceReloadWidgets(reason: "写入双电演示数据")
-        log("已写入双电池合并演示数据 (\(soc1)% + \(soc2)% -> 合并 \(state.mergedSnapshot?.soc ?? 0)%) 并刷新小组件")
+        liveActivity.sync(
+            multiState: state,
+            displayName: settings.displayName,
+            isAnyPackConnected: true,
+            isInForeground: isInForeground
+        )
+        log("已写入双电池合并演示数据 (\(soc1)% + \(soc2)% -> 合并 \(state.mergedSnapshot?.soc ?? 0)%) 并刷新小组件与灵动岛")
     }
 
     func handleScenePhaseChange(isActive: Bool) {
         isInForeground = isActive
+        traceStore.record(.lifecycle, level: .info, "App 切换至\(isActive ? "前台" : "后台")")
+        let anyOnline = settings.boundDevices.contains { packConnectionStates[$0.id] == .connected }
         if isActive {
             endBackgroundExecutionIfNeeded()
-            // 回到前台立即同步所有在线电池，并无感拉起离线电池
             connectAllBoundDevices(reason: "切回前台")
             ensurePollingTimerRunning()
+            liveActivity.handleReturnToForeground(
+                multiState: multiState,
+                displayName: settings.displayName,
+                isAnyPackConnected: anyOnline
+            )
         } else {
             assistScanDelayWork?.cancel()
             assistScanDelayWork = nil
@@ -541,8 +592,13 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             if let current = multiState {
                 SharedBatteryStore.shared.saveMultiState(current)
                 forceReloadWidgets(reason: "切入后台")
+                liveActivity.sync(
+                    multiState: current,
+                    displayName: settings.displayName,
+                    isAnyPackConnected: anyOnline,
+                    isInForeground: false
+                )
             }
-            // 保持所有蓝牙连接在线，并为所有离线已绑定电池挂起系统级 AutoReconnect
             armPendingConnectionsForOfflineBoundDevices()
             restartPollingForBackground()
             scheduleBackgroundRefresh()
@@ -806,6 +862,11 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         session.resetLinkState()
         markSessionConnected(session)
 
+        // 首次连接电池时自动请求一次通知权限，保障 15% 低电紧急报警可用
+        if alertManager.authorizationStatus == .notDetermined {
+            alertManager.requestPermissionIfNeeded()
+        }
+
         // 如果所有已绑定电池都连上了，立刻停扫省电
         let allConnected = settings.boundDevices.allSatisfy { bound in
             guard let uuid = UUID(uuidString: bound.id) else { return true }
@@ -960,7 +1021,9 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             ? .withoutResponse
             : .withResponse
         peripheral.writeValue(packet, for: writeChar, type: writeType)
-        log("[\(session.displayName)] TX [0x\(String(format: "%02X", command.rawValue))]")
+        if traceStore.logRawHexFrames {
+            traceStore.record(.proto, level: .debug, "[\(session.displayName)] TX 0x\(String(format: "%02X", command.rawValue)): \(JBDProtocol.hexString(from: packet))")
+        }
 
         session.commandTimeoutWork?.cancel()
         let timeoutWork = DispatchWorkItem { [weak self] in
@@ -1055,8 +1118,9 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         }
     }
 
-    /// 骑行或充放电时自动提速至 1Hz（每秒采样）保证软件电量计梯形积分精度，驻车空闲时降回 2.5s 省电
+    /// 骑行或充放电（或调试开启强制 1Hz）时自动提速至 1Hz（每秒采样），驻车空闲时降回 2.5s 省电
     private var isHighRateSamplingNeeded: Bool {
+        if traceStore.forceHighRateSampling { return true }
         if rideTelemetry.isActivelyRiding { return true }
         let totalI = abs(multiState?.mergedSnapshot?.current ?? 0)
         return totalI >= 0.5
@@ -1145,6 +1209,9 @@ final class BLEBatteryManager: NSObject, ObservableObject {
     private func handleParsedFrame(_ frame: JBDProtocol.Frame, for session: BatterySession) {
         session.lastRxAt = Date()
         completeInFlightCommand(expectedCommand: frame.command, for: session)
+        if traceStore.logRawHexFrames {
+            traceStore.record(.proto, level: .debug, "[\(session.displayName)] RX 0x\(String(format: "%02X", frame.command)) (\(frame.payload.count)B): \(JBDProtocol.hexString(from: frame.rawData))")
+        }
 
         guard frame.status == 0x00 else {
             log("[\(session.displayName)] BMS 返回错误状态码: 0x\(String(format: "%02X", frame.status))")
@@ -1266,6 +1333,29 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         SharedBatteryStore.shared.saveMultiState(newState)
         adjustForegroundPollingRateIfNeeded()
 
+        // 实时刷新灵动岛（前台自动启动，后台持续更新）
+        liveActivity.sync(
+            multiState: newState,
+            displayName: settings.displayName,
+            isAnyPackConnected: anyOnline,
+            isInForeground: isInForeground
+        )
+
+        // 评估低电量紧急报警通知（默认 <= 15% 触发时效性紧急预警）
+        if let merged = newState.mergedSnapshot {
+            alertManager.evaluate(
+                preciseSOC: totals.preciseSOC,
+                estimatedRangeKm: fgSnapshot.estimatedRangeKm,
+                voltage: merged.voltage,
+                isCharging: merged.chargeState == .charging,
+                isDemoData: false
+            )
+        }
+
+        if delta.dischargedWh > 0.01 || delta.chargedWh > 0.01 {
+            traceStore.record(.fuelGauge, level: .debug, "[\(label)] SOC=\(String(format: "%.1f", delta.packPreciseSOC))% V=\(String(format: "%.2f", info.voltage))V I=\(String(format: "%+.2f", info.current))A ΔWh=\(String(format: "%.3f", delta.dischargedWh)) 合并=\(String(format: "%.1f", totals.preciseSOC))% 续航=\(fgSnapshot.estimatedRangeKm)km")
+        }
+
         let mergedSOC = Int(totals.preciseSOC.rounded())
         let packSOCSignature = existingPacks.map { "\($0.id):\($0.snapshot.soc)" }.joined(separator: ",")
         let signature = "\(mergedSOC)|\(fgSnapshot.estimatedRangeKm)|\(existingPacks.count)|\(packSOCSignature)"
@@ -1276,7 +1366,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             WidgetCenter.shared.reloadAllTimelines()
             lastWidgetReloadAt = now
             lastWidgetSignature = signature
-            log("已同步小组件: 合并 \(String(format: "%.1f", totals.preciseSOC))% / 续航 \(fgSnapshot.estimatedRangeKm)km (\(String(format: "%.1f", fgSnapshot.effectiveWhPerKm))Wh/km)")
+            traceStore.record(.widget, level: .info, "刷新小组件: 合并 \(String(format: "%.1f", totals.preciseSOC))% / 续航 \(fgSnapshot.estimatedRangeKm)km (\(String(format: "%.1f", fgSnapshot.effectiveWhPerKm))Wh/km)")
         }
     }
 
@@ -1295,6 +1385,14 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         self.multiState = current
         SharedBatteryStore.shared.saveMultiState(current)
         adjustForegroundPollingRateIfNeeded()
+
+        let anyOnline = current.packs.contains(where: { $0.isConnected })
+        liveActivity.sync(
+            multiState: current,
+            displayName: settings.displayName,
+            isAnyPackConnected: anyOnline,
+            isInForeground: isInForeground
+        )
 
         if oldRange != fgSnapshot.estimatedRangeKm, Date().timeIntervalSince(lastWidgetReloadAt) >= 20.0 {
             WidgetCenter.shared.reloadAllTimelines()
@@ -1446,6 +1544,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         if debugLogs.count > 180 {
             debugLogs.removeLast(debugLogs.count - 180)
         }
+        traceStore.record(.ble, level: .info, message)
     }
 }
 

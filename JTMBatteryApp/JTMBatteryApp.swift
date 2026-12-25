@@ -12,6 +12,9 @@ struct JTMBatteryApp: App {
             ContentView()
                 .environmentObject(bleManager)
                 .environmentObject(bleManager.rideTelemetry)
+                .environmentObject(bleManager.liveActivity)
+                .environmentObject(bleManager.alertManager)
+                .environmentObject(DiagnosticTraceStore.shared)
                 .onOpenURL { url in
                     if url.scheme == "jtmbattery" {
                         bleManager.requestImmediateSync()
@@ -38,6 +41,13 @@ struct JTMBatteryApp: App {
                 if let state = bleManager.multiState {
                     SharedBatteryStore.shared.saveMultiState(state)
                     WidgetCenter.shared.reloadAllTimelines()
+                    let anyOnline = state.packs.contains(where: { $0.isConnected })
+                    bleManager.liveActivity.sync(
+                        multiState: state,
+                        displayName: bleManager.settings.displayName,
+                        isAnyPackConnected: anyOnline,
+                        isInForeground: false
+                    )
                 }
             }
         }

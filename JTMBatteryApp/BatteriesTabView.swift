@@ -6,6 +6,9 @@ import UIKit
 struct BatteriesTabView: View {
     @EnvironmentObject private var bleManager: BLEBatteryManager
     @EnvironmentObject private var rideTelemetry: RideTelemetryManager
+    @EnvironmentObject private var liveActivity: LiveActivityManager
+    @EnvironmentObject private var alertManager: BatteryAlertManager
+    @EnvironmentObject private var traceStore: DiagnosticTraceStore
 
     @State private var showScannerSheet = false
 
@@ -90,13 +93,13 @@ struct BatteriesTabView: View {
                     }
 
                     NavigationLink {
-                        BLEDebugLogsView()
+                        DebugAndTraceWorkbenchView()
                     } label: {
                         LabeledContent {
-                            Text("\(bleManager.debugLogs.count) 条")
-                                .foregroundStyle(.secondary)
+                            Text(traceStore.isTraceRecordingEnabled ? "录制中 · \(traceStore.entries.count)" : "\(traceStore.entries.count) 条")
+                                .foregroundStyle(traceStore.isTraceRecordingEnabled ? Color.indigo : Color.secondary)
                         } label: {
-                            Label("蓝牙协议与电量计日志", systemImage: "terminal.fill")
+                            Label("灵动岛、报警与 Trace 调试", systemImage: "ladybug.fill")
                         }
                     }
                 }
@@ -658,39 +661,240 @@ struct WidgetDiagnosticsView: View {
     }
 }
 
-struct BLEDebugLogsView: View {
+struct DebugAndTraceWorkbenchView: View {
     @EnvironmentObject private var bleManager: BLEBatteryManager
+    @EnvironmentObject private var liveActivity: LiveActivityManager
+    @EnvironmentObject private var alertManager: BatteryAlertManager
+    @EnvironmentObject private var traceStore: DiagnosticTraceStore
+
+    @State private var selectedCategory: TraceCategory? = nil
     @State private var copiedToast = false
+    @State private var exportURL: URL? = nil
+
+    private var filteredEntries: [TraceEntry] {
+        guard let selectedCategory else { return traceStore.entries }
+        return traceStore.entries.filter { $0.category == selectedCategory }
+    }
 
     var body: some View {
         List {
+            // 1. 灵动岛与锁屏实时活动
             Section {
-                HStack {
-                    Button(copiedToast ? "已复制全部日志" : "复制全部日志") {
-                        UIPasteboard.general.string = bleManager.debugLogs.joined(separator: "\n")
-                        copiedToast = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                            copiedToast = false
+                LabeledContent("运行状态", value: liveActivity.isRunning ? "运行中" : "未启动")
+                LabeledContent("系统实时活动权限", value: liveActivity.areActivitiesEnabled ? "已开启" : "已关闭")
+                Text(liveActivity.lastStatusMessage)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Toggle("连接电池自动开启灵动岛", isOn: $traceStore.autoStartLiveActivity)
+
+                HStack(spacing: 12) {
+                    Button(liveActivity.isRunning ? "立即刷新灵动岛" : "立即开启灵动岛") {
+                        if bleManager.multiState == nil {
+                            bleManager.applyDemoDualSnapshot(soc1: 88, soc2: 84, charging: false)
                         }
+                        bleManager.startLiveActivityManually()
                     }
+                    .buttonStyle(.borderless)
+
                     Spacer()
-                    Button("清空", role: .destructive) {
-                        bleManager.clearDebugLogs()
+
+                    if liveActivity.isRunning {
+                        Button("关闭灵动岛", role: .destructive) {
+                            bleManager.stopLiveActivityManually()
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+            } header: {
+                Text("灵动岛 & 锁屏实时活动")
+            } footer: {
+                Text("提示：iOS 规定灵动岛需在前台首次启动，启动后退到后台或锁屏时会随蓝牙/GPS 唤醒实时更新电量、剩余里程与实时功率。")
+            }
+
+            // 2. 低电量紧急报警通知
+            Section {
+                Picker("低电紧急报警阈值", selection: $traceStore.lowBatteryAlertThreshold) {
+                    Text("关闭").tag(0)
+                    Text("10%").tag(10)
+                    Text("15%（推荐）").tag(15)
+                    Text("20%").tag(20)
+                }
+
+                LabeledContent("系统通知权限", value: notificationAuthText)
+
+                if alertManager.authorizationStatus != .authorized {
+                    Button("请求系统通知权限") {
+                        alertManager.requestPermissionIfNeeded()
+                    }
+                }
+
+                Button("发送 15% 低电紧急测试通知") {
+                    let soc = bleManager.multiState?.displayPreciseSOC ?? 14.2
+                    let km = bleManager.multiState?.autoEstimatedRangeKm ?? 11
+                    alertManager.sendTestAlert(currentSOC: soc, rangeKm: km)
+                }
+
+                Button("重置报警锁存（允许重新触发）") {
+                    alertManager.resetAlertLatch()
+                }
+
+                if let last = alertManager.lastAlertDescription {
+                    Text("最近触发：\(last)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("低电量紧急报警（时效性通知）")
+            } footer: {
+                Text("电量低于设定阈值（默认 15%）时推送时效性紧急通知并响铃震动，低于 8% 二次危急提醒；充回阈值 +3% 后自动重置，充电中不误报。")
+            }
+
+            // 3. 调试开关与测试工具
+            Section {
+                Toggle("Trace 文件实时落盘录制", isOn: $traceStore.isTraceRecordingEnabled)
+                Toggle("记录原始蓝牙 Hex 帧（TX/RX）", isOn: $traceStore.logRawHexFrames)
+                Toggle("强制 1Hz 高频采样（静止也采样）", isOn: $traceStore.forceHighRateSampling)
+
+                if let fileName = traceStore.currentTraceFileName {
+                    LabeledContent("当前 Trace 文件", value: fileName)
+                        .font(.caption)
+                }
+
+                Button("强制重置并重连全部电池") {
+                    bleManager.forceReconnectAllForDebug()
+                }
+
+                Button("写入低电 14% 演示数据（测试灵动岛红警）") {
+                    bleManager.applyDemoDualSnapshot(soc1: 14, soc2: 14, charging: false)
+                }
+
+                Button("重置本次软件电量计会话计数") {
+                    bleManager.fuelGauge.resetSessionCounters()
+                    traceStore.record(.fuelGauge, level: .info, "手动重置软件电量计会话计数")
+                }
+            } header: {
+                Text("调试选项与快捷测试")
+            }
+
+            // 4. Trace 导出与分类过滤
+            Section {
+                HStack(spacing: 12) {
+                    Button(copiedToast ? "已复制 Trace" : "复制当前 Trace") {
+                        UIPasteboard.general.string = traceStore.formattedClipboardDump(filter: selectedCategory)
+                        copiedToast = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedToast = false }
+                    }
+                    .buttonStyle(.borderless)
+
+                    Spacer()
+
+                    ShareLink(item: traceStore.prepareExportFileURL()) {
+                        Label("导出 .log 文件", systemImage: "square.and.arrow.up")
                     }
                     .buttonStyle(.borderless)
                 }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        filterChip(title: "全部", category: nil)
+                        ForEach(TraceCategory.allCases) { cat in
+                            filterChip(title: cat.rawValue, category: cat)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+
+                HStack {
+                    Button("清空内存显示") {
+                        traceStore.clearMemoryEntries()
+                    }
+                    .font(.caption)
+                    .buttonStyle(.borderless)
+
+                    Spacer()
+
+                    let fileCount = traceStore.listTraceFiles().count
+                    Button("清理落盘文件（\(fileCount)）", role: .destructive) {
+                        traceStore.deleteAllTraceFiles()
+                    }
+                    .font(.caption)
+                    .buttonStyle(.borderless)
+                }
+            } header: {
+                Text("Trace 导出与筛选（共 \(filteredEntries.count) 条）")
             }
 
-            Section("实时记录（最新 \(bleManager.debugLogs.count) 条）") {
-                ForEach(Array(bleManager.debugLogs.prefix(80).enumerated()), id: \.offset) { _, line in
-                    Text(line)
-                        .font(.system(size: 11, design: .monospaced))
+            // 5. 毫秒级 Trace 实时流
+            Section("实时 Trace 时间线") {
+                if filteredEntries.isEmpty {
+                    Text("暂无匹配的 Trace 记录")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
+                } else {
+                    ForEach(filteredEntries.prefix(120)) { entry in
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(entry.shortTimeString)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                Text(entry.category.rawValue)
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(entry.category.badgeColor, in: Capsule())
+                                if entry.level == .warn || entry.level == .error {
+                                    Text(entry.level == .error ? "ERR" : "WARN")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(entry.level == .error ? Color.red : Color.orange)
+                                }
+                            }
+                            Text(entry.message)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.primary)
+                                .textSelection(.enabled)
+                        }
+                        .padding(.vertical, 2)
+                    }
                 }
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle("蓝牙通信日志")
+        .navigationTitle("调试选项与 Trace")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            liveActivity.refreshAuthorizationStatus()
+            alertManager.refreshAuthorizationStatus()
+        }
+    }
+
+    private var notificationAuthText: String {
+        switch alertManager.authorizationStatus {
+        case .authorized: return "已允许"
+        case .provisional: return "临时允许"
+        case .denied: return "已拒绝（请去设置开启）"
+        case .ephemeral: return "临时"
+        case .notDetermined: return "未请求"
+        @unknown default: return "未知"
+        }
+    }
+
+    private func filterChip(title: String, category: TraceCategory?) -> some View {
+        let isSelected = (selectedCategory == category)
+        return Button {
+            selectedCategory = category
+        } label: {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(isSelected ? Color.white : Color.primary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    isSelected ? (category?.badgeColor ?? Color.accentColor) : Color(.tertiarySystemFill),
+                    in: Capsule()
+                )
+        }
+        .buttonStyle(.plain)
     }
 }

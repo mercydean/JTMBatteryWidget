@@ -252,6 +252,7 @@ final class RideTelemetryManager: NSObject, ObservableObject {
             lastLocationTimestamp = nil
             locationManager.startUpdatingLocation()
             isTrackingGPS = true
+            DiagnosticTraceStore.shared.record(.gps, level: .info, "启动高精度 GPS 骑行采样")
         }
     }
 
@@ -259,6 +260,7 @@ final class RideTelemetryManager: NSObject, ObservableObject {
         if isTrackingGPS {
             locationManager.stopUpdatingLocation()
             isTrackingGPS = false
+            DiagnosticTraceStore.shared.record(.gps, level: .info, "GPS 已休眠省电")
         }
         currentSpeedKmh = 0
         lastValidLocation = nil
@@ -369,6 +371,7 @@ extension RideTelemetryManager: CLLocationManagerDelegate {
         )
         if !batteryActivelyPowering && speedKmh > 8.0 && !isManualRidePinned {
             pendingCalibrationWh = 0
+            DiagnosticTraceStore.shared.record(.gps, level: .debug, "防污染拦截：车速 \(String(format: "%.1f", speedKmh))km/h 但电池未放电，忽略该段位移")
             return
         }
 
@@ -400,6 +403,7 @@ extension RideTelemetryManager: CLLocationManagerDelegate {
                 energyWh: energyForSegment,
                 band: band
             )
+            DiagnosticTraceStore.shared.record(.gps, level: .debug, "吸收骑行段：+\(String(format: "%.3f", segmentKm))km / \(String(format: "%.2f", energyForSegment))Wh [\(band.title)] -> 模型=\(String(format: "%.1f", efficiencyProfile.ewmaWhPerKm))Wh/km")
 
             // 每累积 0.25 km 自动落盘一次学习模型，防强杀丢数据
             if efficiencyProfile.totalTrackedKm - lastProfilePersistKm >= 0.25 {

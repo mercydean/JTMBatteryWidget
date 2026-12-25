@@ -39,6 +39,10 @@
 	</array>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
+	<key>NSSupportsLiveActivitiesFrequentUpdates</key>
+	<true/>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>用于通过蓝牙连接您的国轩JTM黄金锂电（嘉佰达BMS）并读取电池电量、电压与温度，同步至桌面与锁屏小组件。</string>
 	<key>NSBluetoothPeripheralUsageDescription</key>
