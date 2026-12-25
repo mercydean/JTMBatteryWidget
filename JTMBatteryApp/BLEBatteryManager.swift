@@ -124,6 +124,8 @@ private final class BatterySession {
     var startupFallbackWork: DispatchWorkItem?
     var pendingReconnectWork: DispatchWorkItem?
     var gracePeriodWork: DispatchWorkItem?
+    /// 主动 cancelPeripheralConnection 后等待 didDisconnectPeripheral 再发起 connect，杜绝异步取消误杀新连接
+    var awaitingCancelBeforeReconnect: Bool = false
 
     init(id: UUID, displayName: String, preferredProtocol: BMSProtocolType?) {
         self.id = id
@@ -174,7 +176,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
     static let backgroundRefreshTaskID = "com.jtmbattery.app.refresh"
 
     private let seamlessGracePeriod: TimeInterval = 5.0
-    private let commandTimeoutSeconds: TimeInterval = 2.2
+    private let commandTimeoutSeconds: TimeInterval = 3.0
     private let interCommandGapSeconds: TimeInterval = 0.14
 
     @Published var connectionState: BLEConnectionState = .disconnected
@@ -420,6 +422,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
 
         var missingImmediately = false
         var anyNotYetConnected = false
+        var connectOrderIndex = 0
 
         for bound in settings.boundDevices {
             guard let uuid = UUID(uuidString: bound.id) else { continue }
@@ -430,7 +433,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
                 session.peripheral = p
                 p.delegate = self
                 markSessionConnected(session)
-        liveActivity.cancelDisconnectAutoEnd()
+                liveActivity.cancelDisconnectAutoEnd()
                 if session.writeCharacteristic != nil && session.notifyCharacteristic != nil {
                     enqueueCommand(.basicInfo, for: session, urgent: true)
                 } else if !session.isDiscoveringGATT {
@@ -440,14 +443,31 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             }
 
             anyNotYetConnected = true
-            if !connectBoundDevice(id: uuid, reason: reason) {
-                missingImmediately = true
+            let delay = Double(connectOrderIndex) * 0.12
+            connectOrderIndex += 1
+            if delay <= 0.01 {
+                if !connectBoundDevice(id: uuid, reason: reason) {
+                    missingImmediately = true
+                }
+            } else {
+                // 双电池错峰 120ms 发起连接，避免同一毫秒竞争 iOS 蓝牙 HCI Create Connection 队列
+                if peripheralsByID[uuid] == nil && session.peripheral == nil {
+                    missingImmediately = true
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    guard let self, !self.manualDisconnectIDs.contains(uuid) else { return }
+                    _ = self.connectBoundDevice(id: uuid, reason: reason)
+                }
             }
         }
 
-        if isInForeground && (missingImmediately || anyNotYetConnected) {
-            // 0ms 立即拉起高占空比扫描，让 iOS 蓝牙射频第一时间捕获两块电池的广播包，连齐瞬间即停扫
-            startAutoDiscoveryScanIfNeeded(reason: missingImmediately ? "缓存未命中立即扫描" : "加速双电池并发秒连", force: true)
+        if isInForeground {
+            if missingImmediately {
+                // 仅当系统缓存未命中外设对象时立即短扫，避免无过滤全量扫描抢占弱信号 LE Create Connection 射频窗口
+                startAutoDiscoveryScanIfNeeded(reason: "缓存未命中定向扫描", force: true)
+            } else if anyNotYetConnected {
+                scheduleForegroundAssistScan()
+            }
         }
 
         ensurePollingTimerRunning()
@@ -457,14 +477,21 @@ final class BLEBatteryManager: NSObject, ObservableObject {
     func reconnectDevice(idString: String) {
         guard let uuid = UUID(uuidString: idString) else { return }
         manualDisconnectIDs.remove(uuid)
-        if let session = sessions[uuid], let p = session.peripheral, p.state == .connecting {
-            // 强制取消卡住的旧 pending connect，重新扫描/连接
+        if let session = sessions[uuid], let p = session.peripheral, p.state == .connecting || p.state == .connected {
+            // 安全异步重置：先标记等待 cancel 完成，由 didDisconnectPeripheral（或 0.35s 兜底）再重新发起 connect
+            session.awaitingCancelBeforeReconnect = true
             centralManager.cancelPeripheralConnection(p)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self, session.awaitingCancelBeforeReconnect else { return }
+                session.awaitingCancelBeforeReconnect = false
+                if !self.connectBoundDevice(id: uuid, reason: "手动重连") && self.isInForeground {
+                    self.startAutoDiscoveryScanIfNeeded(reason: "手动重连扫描", force: true)
+                }
+            }
+            return
         }
         if !connectBoundDevice(id: uuid, reason: "手动重连") && isInForeground {
             startAutoDiscoveryScanIfNeeded(reason: "手动重连扫描", force: true)
-        } else if isInForeground {
-            scheduleForegroundAssistScan()
         }
     }
 
@@ -843,17 +870,20 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         assistScanDelayWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.isInForeground else { return }
-            let hasOffline = self.settings.boundDevices.contains { bound in
+            let hasUnarmedOffline = self.settings.boundDevices.contains { bound in
                 guard let uuid = UUID(uuidString: bound.id),
                       !self.manualDisconnectIDs.contains(uuid) else { return false }
-                return self.sessions[uuid]?.rawState != .connected
+                let session = self.sessions[uuid]
+                let state = session?.peripheral?.state
+                // 仅当设备不在 .connected 且不是正在 .connecting（例如系统缓存丢失或回退到 .disconnected）时才扫，绝不打断弱信号握手
+                return state != .connected && state != .connecting
             }
-            if hasOffline {
-                self.startAutoDiscoveryScanIfNeeded(reason: "快速辅助补连", force: false)
+            if hasUnarmedOffline {
+                self.startAutoDiscoveryScanIfNeeded(reason: "补找离线电池", force: false)
             }
         }
         assistScanDelayWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6.0, execute: work)
     }
 
     private func startAutoDiscoveryScanIfNeeded(reason: String, force: Bool) {
@@ -861,23 +891,23 @@ final class BLEBatteryManager: NSObject, ObservableObject {
               isInForeground,
               !isUserScanning,
               !isAutoDiscoveryScanning else { return }
-        if !force && Date().timeIntervalSince(lastAutoDiscoveryScanAt) < 12.0 { return }
+        if !force && Date().timeIntervalSince(lastAutoDiscoveryScanAt) < 25.0 { return }
 
         lastAutoDiscoveryScanAt = Date()
         isAutoDiscoveryScanning = true
-        // AllowDuplicatesKey=true 确保第二块离线电池在短窗口内持续上报广播，连齐瞬间自动停扫
+        // 仅做 4 秒轻量短扫，绝不长期占用 2.4GHz 射频窗口导致弱信号（-95dBm）连接握手超时
         centralManager.scanForPeripherals(
             withServices: nil,
-            options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
+            options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
         )
-        log("高频辅助扫描已绑定电池（\(reason)）...")
+        log("短时辅助扫描已绑定电池（\(reason)）...")
 
         autoScanStopWork?.cancel()
         let stopWork = DispatchWorkItem { [weak self] in
             self?.stopAutoDiscoveryScan()
         }
         autoScanStopWork = stopWork
-        DispatchQueue.main.asyncAfter(deadline: .now() + 12.0, execute: stopWork)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0, execute: stopWork)
     }
 
     private func stopAutoDiscoveryScan() {
@@ -913,11 +943,11 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             assistScanDelayWork?.cancel()
             assistScanDelayWork = nil
             stopAutoDiscoveryScan()
-        } else if isInForeground {
-            // 第一块连上后，0.35s 立即助推其余仍挂起的电池，消除 iOS 蓝牙 HCI 队列先后阻塞
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                self?.boostRemainingOfflineBatteriesAfterConnect()
-            }
+        } else {
+            // 第一块连上后立刻停止任何残留扫描，把全部 2.4GHz 射频时隙让给第二块电池的 LE Create Connection
+            stopAutoDiscoveryScan()
+            // 确保其余尚未挂起的离线电池处于 pending connect 状态（绝不 cancel 正在 .connecting 的弱信号握手！）
+            armPendingConnectionsForOfflineBoundDevices()
         }
 
         if isInForeground {
@@ -928,33 +958,6 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         }
 
         attachCachedCharacteristicsOrDiscover(for: peripheral, session: session)
-    }
-
-    private func boostRemainingOfflineBatteriesAfterConnect() {
-        guard centralManager.state == .poweredOn, isInForeground else { return }
-        var anyStillOffline = false
-        let now = Date()
-        for bound in settings.boundDevices {
-            guard let uuid = UUID(uuidString: bound.id),
-                  !manualDisconnectIDs.contains(uuid) else { continue }
-            let session = ensureSession(for: uuid, displayName: bound.displayLabel)
-            guard session.rawState != .connected else { continue }
-            anyStillOffline = true
-            if let p = session.peripheral ?? peripheralsByID[uuid] ?? centralManager.retrievePeripherals(withIdentifiers: [uuid]).first {
-                peripheralsByID[uuid] = p
-                let stuck = p.state == .connecting && (session.connectInitiatedAt.map { now.timeIntervalSince($0) > 1.8 } ?? true)
-                if stuck {
-                    log("[\(bound.displayLabel)] 另一块已连上，刷新挂起连接消除排队延迟")
-                    centralManager.cancelPeripheralConnection(p)
-                    initiateConnect(peripheral: p, session: session, isReconnect: true)
-                } else if p.state == .disconnected {
-                    initiateConnect(peripheral: p, session: session, isReconnect: true)
-                }
-            }
-        }
-        if anyStillOffline {
-            startAutoDiscoveryScanIfNeeded(reason: "首块连上后助推剩余电池", force: true)
-        }
     }
 
     private func attachCachedCharacteristicsOrDiscover(for peripheral: CBPeripheral, session: BatterySession) {
@@ -972,16 +975,12 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             }
         }
 
-        // 2. 定向服务发现（覆盖 FF00 / Nordic UART 6E400001 / FFE0 / FFF0）
+        // 2. 极速单服务发现：若已记住该电池的主服务（如 FF00），仅查这 1 个 UUID，减少 75% 弱信号空口交互！
         var targetUUIDs: [CBUUID] = []
         if let savedService = boundDevice(for: session.id)?.preferredServiceUUID, !savedService.isEmpty {
-            targetUUIDs.append(CBUUID(string: savedService))
-        }
-        for uuidStr in JBDProtocol.fallbackServiceUUIDs {
-            let cbuuid = CBUUID(string: uuidStr)
-            if !targetUUIDs.contains(cbuuid) {
-                targetUUIDs.append(cbuuid)
-            }
+            targetUUIDs = [CBUUID(string: savedService)]
+        } else {
+            targetUUIDs = JBDProtocol.fallbackServiceUUIDs.map { CBUUID(string: $0) }
         }
 
         session.isDiscoveringGATT = true
@@ -1067,7 +1066,9 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             if !session.startupSyncScheduled {
                 session.startupSyncScheduled = true
                 enqueueCommand(.basicInfo, for: session, urgent: true)
-                enqueueCommand(.cellVoltages, for: session, urgent: false)
+                if isInForeground && session.protocolLocked {
+                    enqueueCommand(.cellVoltages, for: session, urgent: false)
+                }
                 ensurePollingTimerRunning()
             }
             return
@@ -1086,7 +1087,9 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             let fallback = DispatchWorkItem { [weak self] in
                 guard let self, session.peripheral?.state == .connected else { return }
                 self.enqueueCommand(.basicInfo, for: session, urgent: true)
-                self.enqueueCommand(.cellVoltages, for: session, urgent: false)
+                if self.isInForeground && session.protocolLocked {
+                    self.enqueueCommand(.cellVoltages, for: session, urgent: false)
+                }
                 self.ensurePollingTimerRunning()
             }
             session.startupFallbackWork = fallback
@@ -1171,7 +1174,9 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             self?.handleCommandTimeout(command, for: session)
         }
         session.commandTimeoutWork = timeoutWork
-        DispatchQueue.main.asyncAfter(deadline: .now() + commandTimeoutSeconds, execute: timeoutWork)
+        let rssi = packRSSIs[session.id.uuidString] ?? -60
+        let effectiveTimeout: TimeInterval = (rssi < -85 || !isInForeground) ? 3.8 : commandTimeoutSeconds
+        DispatchQueue.main.asyncAfter(deadline: .now() + effectiveTimeout, execute: timeoutWork)
     }
 
     private func handleCommandTimeout(_ command: JBDProtocol.Command, for session: BatterySession) {
@@ -1321,7 +1326,6 @@ final class BLEBatteryManager: NSObject, ObservableObject {
     private func performPollingTick(isBackground: Bool) {
         guard centralManager.state == .poweredOn else { return }
         let now = Date()
-        var anyOfflineBound = false
 
         for (packIndex, bound) in settings.boundDevices.enumerated() {
             guard let uuid = UUID(uuidString: bound.id),
@@ -1329,7 +1333,6 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             let session = ensureSession(for: uuid, displayName: bound.displayLabel)
 
             guard let peripheral = session.peripheral ?? peripheralsByID[uuid] else {
-                anyOfflineBound = true
                 continue
             }
 
@@ -1351,7 +1354,8 @@ final class BLEBatteryManager: NSObject, ObservableObject {
 
                 session.pollStep += 1
                 let staggerDelay = Double(packIndex) * 0.25
-                let cellModulo = currentForegroundPollInterval <= 1.2 ? 12 : 5
+                let weakSignal = (packRSSIs[bound.id] ?? -60) < -85
+                let cellModulo = (currentForegroundPollInterval <= 1.2 || weakSignal) ? 12 : 5
                 let shouldPollCells = !isBackground && session.protocolLocked && session.pollStep % cellModulo == 0
 
                 if staggerDelay <= 0.01 {
@@ -1375,14 +1379,19 @@ final class BLEBatteryManager: NSObject, ObservableObject {
                     session.lastRSSIReadAt = now
                 }
             } else {
-                anyOfflineBound = true
-                if peripheral.state == .disconnected && session.pendingReconnectWork == nil {
+                if peripheral.state == .disconnected && session.pendingReconnectWork == nil && !session.awaitingCancelBeforeReconnect {
                     initiateConnect(peripheral: peripheral, session: session, isReconnect: true)
                 }
             }
         }
 
-        if anyOfflineBound && !isBackground && Date().timeIntervalSince(lastAutoDiscoveryScanAt) >= 16.0 {
+        let anyMissingPeripheral = settings.boundDevices.contains { bound in
+            guard let uuid = UUID(uuidString: bound.id),
+                  !manualDisconnectIDs.contains(uuid) else { return false }
+            let p = sessions[uuid]?.peripheral ?? peripheralsByID[uuid]
+            return p == nil || p?.state == .disconnected
+        }
+        if anyMissingPeripheral && !isBackground && Date().timeIntervalSince(lastAutoDiscoveryScanAt) >= 25.0 {
             startAutoDiscoveryScanIfNeeded(reason: "补连离线电池", force: false)
         }
     }
@@ -1775,8 +1784,16 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         packRSSIs.removeValue(forKey: idString)
 
         if !isInForeground {
-            // 留足 12 秒后台保活窗口：确保 8 秒断连确认 + 结束灵动岛 XPC 调用可靠完成
-            extendBackgroundExecution(reason: "后台断链重挂与灵动岛清理", duration: 12.0)
+            // 留足 24 秒后台保活窗口：确保 18 秒断连确认 + 结束灵动岛 XPC 调用可靠完成
+            extendBackgroundExecution(reason: "后台断链重挂与灵动岛清理", duration: 24.0)
+        }
+
+        // 若是我们主动触发的“先 cancel 后 reconnect”，此时 cancel 已彻底完成，安全发起全新连接！
+        if session.awaitingCancelBeforeReconnect {
+            session.awaitingCancelBeforeReconnect = false
+            log("[\(label)] 旧连接已清理，发起全新直连")
+            initiateConnect(peripheral: peripheral, session: session, isReconnect: true)
+            return
         }
 
         let bound = isDeviceBound(id)
@@ -1819,8 +1836,8 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         }
         if !anyRawConnected {
             liveActivity.scheduleDisconnectAutoEnd(
-                graceSeconds: immediate ? 0.0 : 8.0,
-                reason: immediate ? "已断开蓝牙，立即关闭灵动岛" : "离开车辆蓝牙断开超 8 秒，自动关闭灵动岛"
+                graceSeconds: immediate ? 0.0 : 18.0,
+                reason: immediate ? "已断开蓝牙，立即关闭灵动岛" : "离开车辆蓝牙断开超 18 秒，自动关闭灵动岛"
             )
         }
     }
@@ -1928,17 +1945,13 @@ extension BLEBatteryManager: CBCentralManagerDelegate {
         let advName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
         let name = (advName ?? peripheral.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // 命中已绑定电池：若离线或挂起超 2.5 秒仍未连上，立刻用最新发现的外设刷新直连！
+        // 命中已绑定电池：仅当状态为 .disconnected 时才发起直连；
+        // 绝不对已经 .connecting 的外设调用 cancelPeripheralConnection + connect（否则异步 cancel 会在 1ms 后误杀刚发起的新连接，导致弱信号下反复断连死循环！）
         if let matchedBound = settings.boundDevices.first(where: {
             $0.id == peripheral.identifier.uuidString || (!name.isEmpty && $0.name.caseInsensitiveCompare(name) == .orderedSame)
         }), let boundUUID = UUID(uuidString: matchedBound.id), !manualDisconnectIDs.contains(boundUUID) {
             let session = ensureSession(for: peripheral.identifier, displayName: matchedBound.displayLabel)
-            let stuckConnecting = peripheral.state == .connecting && (session.connectInitiatedAt.map { Date().timeIntervalSince($0) > 2.5 } ?? false)
-            if stuckConnecting {
-                log("[\(matchedBound.displayLabel)] 收到新鲜广播（\(RSSI.intValue) dBm），立即刷新连接")
-                centralManager.cancelPeripheralConnection(peripheral)
-                initiateConnect(peripheral: peripheral, session: session, isReconnect: true)
-            } else if peripheral.state == .disconnected {
+            if peripheral.state == .disconnected && !session.awaitingCancelBeforeReconnect {
                 log("[\(matchedBound.displayLabel)] 捕捉到广播（\(RSSI.intValue) dBm），立即直连")
                 initiateConnect(peripheral: peripheral, session: session, isReconnect: true)
             }
@@ -2124,7 +2137,8 @@ extension BLEBatteryManager: CBPeripheralDelegate {
             session.startupFallbackWork?.cancel()
             session.startupFallbackWork = nil
             enqueueCommand(.basicInfo, for: session, urgent: true)
-            if session.protocolLocked {
+            // 后台仅拉取 43B 核心状态帧 (0x03)，省掉 55B 电芯表减少弱信号超时；前台再补拉 24 串电芯电压
+            if isInForeground && session.protocolLocked {
                 enqueueCommand(.cellVoltages, for: session, urgent: false)
             }
             ensurePollingTimerRunning()

@@ -78,12 +78,12 @@ final class LiveActivityManager: ObservableObject {
             updatedAt: Date()
         )
 
-        // 若有电池在线，取消断连自动结束倒计时；若全部电池断开（离开车辆），8 秒防抖后自动关闭灵动岛与锁屏实时活动
+        // 若有电池在线，取消断连自动结束倒计时；若全部电池断开（离开车辆），18 秒防抖后自动关闭灵动岛与锁屏实时活动
         if isAnyPackConnected || multiState.isDemoData {
             disconnectAutoEndWork?.cancel()
             disconnectAutoEndWork = nil
         } else {
-            scheduleDisconnectAutoEnd(graceSeconds: 8.0, reason: "离开车辆蓝牙已断开，自动关闭灵动岛")
+            scheduleDisconnectAutoEnd(graceSeconds: 18.0, reason: "离开车辆蓝牙已断开，自动关闭灵动岛")
         }
 
         // 1. 若灵动岛已在运行 -> 前台与后台均可直接更新！
