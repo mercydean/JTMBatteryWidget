@@ -11,6 +11,7 @@ struct JTMBatteryApp: App {
         WindowGroup {
             ContentView()
                 .environmentObject(bleManager)
+                .environmentObject(bleManager.rideTelemetry)
                 .preferredColorScheme(.dark)
                 .onOpenURL { url in
                     if url.scheme == "jtmbattery" {

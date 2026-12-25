@@ -14,6 +14,14 @@ struct BatteryWidgetEntry: TimelineEntry {
     var packs: [BatteryPackRecord] {
         multiState?.packs ?? []
     }
+
+    var autoRangeKm: Int {
+        multiState?.autoEstimatedRangeKm ?? 0
+    }
+
+    var preciseSOC: Double {
+        multiState?.displayPreciseSOC ?? 0
+    }
 }
 
 struct BatteryWidgetProvider: TimelineProvider {
@@ -48,7 +56,6 @@ struct BatteryWidgetProvider: TimelineProvider {
             settings: store.loadSettings(),
             hasSharedChannel: store.hasAnySharedChannel
         )
-        // 每 30 分钟兜底刷新一次时间显示，实际电量由主 App 蓝牙同步后主动触发 reloadAllTimelines()
         let nextUpdate = Calendar.current.date(byAdding: .minute, value: 30, to: now) ?? now.addingTimeInterval(1800)
         completion(Timeline(entries: [entry], policy: .after(nextUpdate)))
     }
@@ -63,7 +70,7 @@ struct JTMBatteryWidget: Widget {
                 .widgetURL(URL(string: "jtmbattery://refresh"))
         }
         .configurationDisplayName("JTM 黄金锂电电量")
-        .description("在主屏幕或锁屏查看单/双电池合并电量、总电压、剩余容量与预估续航。")
+        .description("在主屏幕或锁屏查看单/双电池精准合并电量、总电压与 GPS 自学习真实续航。")
         .supportedFamilies([
             .systemSmall,
             .systemMedium,
@@ -107,7 +114,7 @@ private struct SmallHomeBatteryView: View {
     var body: some View {
         Group {
             if let snap = entry.snapshot {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 4) {
                         Image(systemName: snap.chargeState == .charging ? "bolt.batteryblock.fill" : "battery.100")
                             .font(.caption.weight(.bold))
@@ -129,31 +136,30 @@ private struct SmallHomeBatteryView: View {
 
                     Spacer(minLength: 0)
 
-                    HStack(alignment: .firstTextBaseline, spacing: 2) {
-                        Text("\(snap.soc)")
-                            .font(.system(size: 38, weight: .bold, design: .rounded))
+                    HStack(alignment: .firstTextBaseline, spacing: 1) {
+                        Text(String(format: "%.1f", entry.preciseSOC))
+                            .font(.system(size: 32, weight: .bold, design: .rounded).monospacedDigit())
                             .foregroundStyle(.white)
                             .minimumScaleFactor(0.75)
                         Text("%")
-                            .font(.headline.weight(.semibold))
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(snap.accentColor)
                     }
 
-                    // 合并电量进度条
                     GeometryReader { geo in
                         ZStack(alignment: .leading) {
                             Capsule()
                                 .fill(Color.white.opacity(0.14))
                             Capsule()
                                 .fill(snap.accentColor)
-                                .frame(width: max(6, geo.size.width * CGFloat(max(0, min(100, snap.soc))) / 100.0))
+                                .frame(width: max(6, geo.size.width * CGFloat(max(0, min(100, entry.preciseSOC))) / 100.0))
                         }
                     }
                     .frame(height: 6)
 
                     if entry.packs.count >= 2 {
                         let summary = entry.packs.prefix(2).enumerated().map { idx, p in
-                            "#\(idx + 1) \(p.snapshot.soc)%"
+                            "#\(idx + 1) \(String(format: "%.0f%%", p.snapshot.displayPreciseSOC))"
                         }.joined(separator: " · ")
                         Text(summary)
                             .font(.system(size: 10, weight: .semibold).monospacedDigit())
@@ -166,9 +172,9 @@ private struct SmallHomeBatteryView: View {
                             .font(.caption2.weight(.semibold).monospacedDigit())
                             .foregroundStyle(gold)
                         Spacer()
-                        Text("≈\(snap.estimatedRangeKm(fullRangeKm: entry.settings.fullRangeKm))km")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.white.opacity(0.8))
+                        Text("≈\(entry.autoRangeKm)km")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.88))
                     }
 
                     HStack(spacing: 3) {
@@ -181,9 +187,13 @@ private struct SmallHomeBatteryView: View {
                             Text("充电中")
                                 .font(.system(size: 10, weight: .semibold))
                                 .foregroundStyle(snap.accentColor)
+                        } else if let rate = entry.multiState?.fuelGauge?.effectiveWhPerKm {
+                            Spacer()
+                            Text(String(format: "%.0fWh/km", rate))
+                                .font(.system(size: 9).monospacedDigit())
                         }
                     }
-                    .foregroundStyle(.white.opacity(0.55))
+                    .foregroundStyle(.white.opacity(0.58))
                 }
             } else {
                 VStack(alignment: .leading, spacing: 8) {
@@ -222,13 +232,15 @@ private struct MediumHomeBatteryView: View {
     var body: some View {
         Group {
             if let snap = entry.snapshot {
+                let fg = entry.multiState?.fuelGauge
+                let remWh = fg?.remainingWh ?? snap.estimatedRemainingWh
                 HStack(spacing: 14) {
-                    // 左侧合并环形电量
+                    // 左侧合并环形电量（0.1% + 自学习续航）
                     ZStack {
                         Circle()
                             .stroke(Color.white.opacity(0.12), lineWidth: 10)
                         Circle()
-                            .trim(from: 0, to: CGFloat(max(0, min(100, snap.soc))) / 100.0)
+                            .trim(from: 0, to: CGFloat(max(0, min(100, entry.preciseSOC))) / 100.0)
                             .stroke(snap.accentColor, style: StrokeStyle(lineWidth: 10, lineCap: .round))
                             .rotationEffect(.degrees(-90))
 
@@ -242,17 +254,18 @@ private struct MediumHomeBatteryView: View {
                                     .font(.system(size: 9, weight: .semibold))
                                     .foregroundStyle(gold)
                             }
-                            Text("\(snap.soc)%")
-                                .font(.system(size: 24, weight: .bold, design: .rounded))
+                            Text(String(format: "%.1f%%", entry.preciseSOC))
+                                .font(.system(size: 20, weight: .bold, design: .rounded).monospacedDigit())
                                 .foregroundStyle(.white)
-                            Text("≈\(snap.estimatedRangeKm(fullRangeKm: entry.settings.fullRangeKm))km")
-                                .font(.system(size: 10, weight: .medium))
+                                .minimumScaleFactor(0.8)
+                            Text("≈\(entry.autoRangeKm)km")
+                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
                                 .foregroundStyle(gold)
                         }
                     }
-                    .frame(width: 104, height: 104)
+                    .frame(width: 106, height: 106)
 
-                    // 右侧合并指标 + 分电池胶囊
+                    // 右侧合并指标 + 分电池胶囊 + 实测能耗
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text(entry.settings.displayName)
@@ -275,7 +288,7 @@ private struct MediumHomeBatteryView: View {
                                         Text("#\(idx + 1)")
                                             .font(.system(size: 9, weight: .semibold))
                                             .foregroundStyle(.white.opacity(0.6))
-                                        Text("\(pack.snapshot.soc)%")
+                                        Text(String(format: "%.0f%%", pack.snapshot.displayPreciseSOC))
                                             .font(.system(size: 11, weight: .bold).monospacedDigit())
                                             .foregroundStyle(pack.snapshot.accentColor)
                                         Text(String(format: "%.1fV", pack.snapshot.voltage))
@@ -295,10 +308,10 @@ private struct MediumHomeBatteryView: View {
                         }
 
                         HStack(spacing: 12) {
-                            miniMetric(label: entry.packs.count >= 2 ? "合并容量" : "剩余容量", value: String(format: "%.1f/%.0fAh", snap.remainingAh, snap.nominalAh))
+                            miniMetric(label: "剩余能量", value: String(format: "%.0fWh", remWh))
                             miniMetric(
-                                label: "最高温度",
-                                value: snap.maxTemperature.map { String(format: "%.1f°C", $0) } ?? "--"
+                                label: "实测能耗",
+                                value: fg.map { String(format: "%.1fWh/km", $0.effectiveWhPerKm) } ?? String(format: "%.1fAh", snap.remainingAh)
                             )
                         }
 
@@ -306,9 +319,13 @@ private struct MediumHomeBatteryView: View {
                             Image(systemName: "arrow.triangle.2.circlepath")
                                 .font(.system(size: 9))
                             Text("同步于 \(snap.updatedAt.formatted(.dateTime.hour().minute()))")
+                            if let trip = fg?.activeTrip, trip.distanceKm >= 0.1 {
+                                Text("· 已跑\(String(format: "%.1fkm", trip.distanceKm))")
+                            }
                         }
                         .font(.system(size: 10))
-                        .foregroundStyle(.white.opacity(0.55))
+                        .foregroundStyle(.white.opacity(0.58))
+                        .lineLimit(1)
                     }
                 }
             } else {
@@ -321,7 +338,7 @@ private struct MediumHomeBatteryView: View {
                             .font(.headline)
                             .foregroundStyle(.white)
                         Text(entry.hasSharedChannel
-                             ? "72V 磷酸铁锂 · 支持双电池合并显示"
+                             ? "72V 磷酸铁锂 · 软件电量计 + GPS续航"
                              : "未检测到 App Group / Keychain 共享容器")
                             .font(.caption)
                             .foregroundStyle(entry.hasSharedChannel ? gold : .orange)
@@ -353,6 +370,7 @@ private struct MediumHomeBatteryView: View {
             Text(value)
                 .font(.caption.weight(.bold).monospacedDigit())
                 .foregroundStyle(.white)
+                .lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -366,10 +384,10 @@ private struct LockScreenCircularView: View {
     var body: some View {
         Group {
             if let snap = entry.snapshot {
-                Gauge(value: Double(max(0, min(100, snap.soc))), in: 0...100) {
+                Gauge(value: max(0, min(100, entry.preciseSOC)), in: 0...100) {
                     Image(systemName: snap.chargeState == .charging ? "bolt.fill" : "battery.100")
                 } currentValueLabel: {
-                    Text("\(snap.soc)")
+                    Text("\(Int(entry.preciseSOC.rounded()))")
                         .font(.system(size: 17, weight: .bold, design: .rounded))
                 }
                 .gaugeStyle(.accessoryCircular)
@@ -403,23 +421,22 @@ private struct LockScreenRectangularView: View {
                             .font(.caption2.weight(.semibold))
                             .lineLimit(1)
                         Spacer()
-                        Text("\(snap.soc)%")
+                        Text(String(format: "%.1f%%", entry.preciseSOC))
                             .font(.caption.weight(.bold).monospacedDigit())
                     }
 
-                    Gauge(value: Double(max(0, min(100, snap.soc))), in: 0...100) {
+                    Gauge(value: max(0, min(100, entry.preciseSOC)), in: 0...100) {
                         EmptyView()
                     }
                     .gaugeStyle(.accessoryLinear)
 
                     HStack {
                         if entry.packs.count >= 2 {
-                            let detail = entry.packs.prefix(2).enumerated().map { "#\($0.offset + 1):\($0.element.snapshot.soc)%" }.joined(separator: " ")
-                            Text("\(String(format: "%.1fV", snap.voltage)) · \(detail)")
+                            Text(String(format: "%.1fV · ≈%dkm", snap.voltage, entry.autoRangeKm))
                                 .font(.caption2.monospacedDigit())
                                 .lineLimit(1)
                         } else {
-                            Text(String(format: "%.1fV · ≈%dkm", snap.voltage, snap.estimatedRangeKm(fullRangeKm: entry.settings.fullRangeKm)))
+                            Text(String(format: "%.1fV · ≈%dkm", snap.voltage, entry.autoRangeKm))
                                 .font(.caption2.monospacedDigit())
                         }
                         Spacer()
@@ -452,7 +469,7 @@ private struct LockScreenInlineView: View {
             if let snap = entry.snapshot {
                 let icon = snap.chargeState == .charging ? "bolt.fill" : "battery.100"
                 let prefix = entry.packs.count >= 2 ? "双电" : "JTM"
-                Label("\(prefix) \(snap.soc)% · \(String(format: "%.1fV", snap.voltage))", systemImage: icon)
+                Label("\(prefix) \(String(format: "%.0f", entry.preciseSOC))% · ≈\(entry.autoRangeKm)km", systemImage: icon)
             } else {
                 Label("JTM 未同步", systemImage: "bolt.batteryblock")
             }

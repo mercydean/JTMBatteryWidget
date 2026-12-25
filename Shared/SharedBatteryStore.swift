@@ -17,10 +17,12 @@ final class SharedBatteryStore {
     private let multiStateKey = "jtm_multi_battery_state_v2"
     private let legacySnapshotKey = "jtm_latest_battery_snapshot_v1"
     private let settingsKey = "jtm_battery_user_settings_v1"
+    private let efficiencyProfileKey = "jtm_efficiency_profile_v1"
 
     private let keychainService = "com.jtmbattery.shared.store.v2"
     private let keychainStateAccount = "multi_battery_state"
     private let keychainSettingsAccount = "battery_user_settings"
+    private let keychainEfficiencyAccount = "efficiency_profile"
 
     let activeAppGroupID: String
     let isUsingSharedContainer: Bool
@@ -267,6 +269,59 @@ final class SharedBatteryStore {
         return BatteryUserSettings()
     }
 
+    // MARK: - Learned Efficiency Profile (GPS Self-Learning Range)
+
+    func saveEfficiencyProfile(_ profile: LearnedEfficiencyProfile) {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(profile) else { return }
+
+        defaults.set(data, forKey: efficiencyProfileKey)
+        defaults.synchronize()
+
+        if let fileURL = efficiencyProfileFileURL {
+            try? data.write(to: fileURL, options: .atomic)
+        }
+
+        if let kcGroup = activeKeychainGroup {
+            _ = writeKeychainData(data, account: keychainEfficiencyAccount, accessGroup: kcGroup)
+        }
+    }
+
+    func loadEfficiencyProfile() -> LearnedEfficiencyProfile {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
+        if let fileURL = efficiencyProfileFileURL,
+           let data = try? Data(contentsOf: fileURL),
+           let profile = try? decoder.decode(LearnedEfficiencyProfile.self, from: data) {
+            return profile
+        }
+
+        if let data = defaults.data(forKey: efficiencyProfileKey),
+           let profile = try? decoder.decode(LearnedEfficiencyProfile.self, from: data) {
+            return profile
+        }
+
+        if let kcGroup = activeKeychainGroup,
+           let data = readKeychainData(account: keychainEfficiencyAccount, accessGroup: kcGroup),
+           let profile = try? decoder.decode(LearnedEfficiencyProfile.self, from: data) {
+            return profile
+        }
+
+        return LearnedEfficiencyProfile()
+    }
+
+    func clearEfficiencyProfile() {
+        defaults.removeObject(forKey: efficiencyProfileKey)
+        if let fileURL = efficiencyProfileFileURL {
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+        if let kcGroup = activeKeychainGroup {
+            deleteKeychainData(account: keychainEfficiencyAccount, accessGroup: kcGroup)
+        }
+    }
+
     // MARK: - File Paths
 
     private var multiStateFileURL: URL? {
@@ -279,6 +334,10 @@ final class SharedBatteryStore {
 
     private var settingsFileURL: URL? {
         containerURL?.appendingPathComponent("battery_settings.json")
+    }
+
+    private var efficiencyProfileFileURL: URL? {
+        containerURL?.appendingPathComponent("efficiency_profile_v1.json")
     }
 
     // MARK: - Keychain Helpers

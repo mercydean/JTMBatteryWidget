@@ -24,10 +24,336 @@ enum BatteryChargeState: String, Codable, Equatable {
     }
 }
 
+/// 速度区间划分（适配 72V 电动摩托/电摩真实工况）
+enum SpeedBand: String, Codable, CaseIterable, Identifiable {
+    case idle      // 0 - 5 km/h（等红灯/怠速/推车）
+    case low       // 5 - 25 km/h（低速巡航/拥堵）
+    case medium    // 25 - 45 km/h（中速通勤）
+    case high      // 45 - 65 km/h（高速骑行）
+    case sprint    // 65+ km/h（极速冲刺）
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .idle: return "怠速/等灯"
+        case .low: return "低速巡航"
+        case .medium: return "中速通勤"
+        case .high: return "高速骑行"
+        case .sprint: return "极速冲刺"
+        }
+    }
+
+    var rangeText: String {
+        switch self {
+        case .idle: return "0-5 km/h"
+        case .low: return "5-25 km/h"
+        case .medium: return "25-45 km/h"
+        case .high: return "45-65 km/h"
+        case .sprint: return "65+ km/h"
+        }
+    }
+
+    /// 72V 电摩物理风阻先验能耗 (Wh/km)，用于在对应速度段样本不足时平滑过渡
+    var physicalPriorWhPerKm: Double {
+        switch self {
+        case .idle: return 38.0
+        case .low: return 24.0
+        case .medium: return 34.0
+        case .high: return 49.0
+        case .sprint: return 68.0
+        }
+    }
+
+    static func classify(speedKmh: Double) -> SpeedBand {
+        switch speedKmh {
+        case ..<5.0: return .idle
+        case 5.0..<25.0: return .low
+        case 25.0..<45.0: return .medium
+        case 45.0..<65.0: return .high
+        default: return .sprint
+        }
+    }
+}
+
+/// 单个速度区间的骑行时长、里程与能耗统计
+struct SpeedBandStats: Codable, Equatable {
+    var durationSeconds: Double = 0
+    var distanceKm: Double = 0
+    var energyWh: Double = 0
+
+    var whPerKm: Double? {
+        guard distanceKm >= 0.05 else { return nil }
+        return energyWh / distanceKm
+    }
+
+    var avgSpeedKmh: Double {
+        guard durationSeconds > 1 else { return 0 }
+        return distanceKm / (durationSeconds / 3600.0)
+    }
+}
+
+/// 单次骑行行程记录（含分速度段统计、消耗电量与均速）
+struct RideTripRecord: Codable, Identifiable, Equatable {
+    var id: String = UUID().uuidString
+    var startedAt: Date
+    var updatedAt: Date
+    var distanceKm: Double = 0
+    var movingSeconds: Double = 0
+    var totalSeconds: Double = 0
+    var consumedWh: Double = 0
+    var consumedAh: Double = 0
+    var regenWh: Double = 0
+    var startSOC: Double
+    var endSOC: Double
+    var maxSpeedKmh: Double = 0
+    var speedBands: [String: SpeedBandStats] = [:]
+
+    var netConsumedWh: Double {
+        max(0, consumedWh - regenWh)
+    }
+
+    var socUsed: Double {
+        max(0, startSOC - endSOC)
+    }
+
+    var avgSpeedKmh: Double {
+        guard movingSeconds >= 5 else { return 0 }
+        return distanceKm / (movingSeconds / 3600.0)
+    }
+
+    var whPerKm: Double? {
+        guard distanceKm >= 0.15, netConsumedWh > 0.5 else { return nil }
+        return netConsumedWh / distanceKm
+    }
+
+    var kmPerPercent: Double? {
+        guard distanceKm >= 0.3, socUsed >= 0.3 else { return nil }
+        return distanceKm / socUsed
+    }
+
+    func stats(for band: SpeedBand) -> SpeedBandStats {
+        speedBands[band.rawValue] ?? SpeedBandStats()
+    }
+
+    /// 格式化骑行时长
+    static func formatDuration(_ seconds: Double) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 {
+            return String(format: "%d小时%02d分", h, m)
+        } else if m > 0 {
+            return String(format: "%d分%02d秒", m, s)
+        } else {
+            return "\(s)秒"
+        }
+    }
+}
+
+/// 单速度段的持久化学习参数
+struct SpeedBandLearnedStat: Codable, Equatable {
+    var trackedKm: Double = 0
+    var trackedWh: Double = 0
+    var ewmaWhPerKm: Double
+
+    init(trackedKm: Double = 0, trackedWh: Double = 0, ewmaWhPerKm: Double) {
+        self.trackedKm = trackedKm
+        self.trackedWh = trackedWh
+        self.ewmaWhPerKm = ewmaWhPerKm
+    }
+}
+
+/// 续航工况场景估算（供 App 展示“不同速度分别还能跑多远”）
+struct RangeScenarioEstimate: Identifiable, Equatable {
+    let band: SpeedBand
+    let whPerKm: Double
+    let rangeKm: Int
+    let isLearned: Bool
+
+    var id: String { band.rawValue }
+}
+
+/// 自学习能耗与续航模型（持久化于共享容器，彻底免去手动输入续航）
+struct LearnedEfficiencyProfile: Codable, Equatable {
+    static let defaultPriorWhPerKm: Double = 38.0
+    static let minReasonableWhPerKm: Double = 10.0
+    static let maxReasonableWhPerKm: Double = 140.0
+
+    var totalTrackedKm: Double = 0
+    var totalTrackedWh: Double = 0
+    var ewmaWhPerKm: Double = LearnedEfficiencyProfile.defaultPriorWhPerKm
+    var speedBandLearned: [String: SpeedBandLearnedStat] = [:]
+    var recentTrips: [RideTripRecord] = []
+    var lastCalibratedAt: Date? = nil
+
+    /// 吸收一段有效 GPS + BMS 能耗增量（仅在电池真实放电且所有已绑定电池在线时调用）
+    mutating func ingestSegment(distanceKm: Double, energyWh: Double, band: SpeedBand) {
+        guard distanceKm > 0.002, energyWh >= 0 else { return }
+
+        totalTrackedKm += distanceKm
+        totalTrackedWh += energyWh
+
+        // 仅在有效骑行段（非怠速）更新每公里能耗模型
+        guard band != .idle else { return }
+
+        let segmentWhPerKm = min(Self.maxReasonableWhPerKm, max(Self.minReasonableWhPerKm, energyWh / distanceKm))
+
+        // 贝叶斯平滑：前 1.5km 从物理先验快速收敛到真实实测值；之后按约 25km 半衰期指数平滑适应近期习惯与季节温度
+        let priorEquivalentKm = 1.5
+        if totalTrackedKm <= 12.0 {
+            let blendedWh = totalTrackedWh + Self.defaultPriorWhPerKm * priorEquivalentKm
+            let blendedKm = totalTrackedKm + priorEquivalentKm
+            ewmaWhPerKm = min(Self.maxReasonableWhPerKm, max(Self.minReasonableWhPerKm, blendedWh / blendedKm))
+        } else {
+            let alpha = min(0.25, distanceKm / 25.0)
+            ewmaWhPerKm = ewmaWhPerKm * (1.0 - alpha) + segmentWhPerKm * alpha
+        }
+
+        var bandStat = speedBandLearned[band.rawValue] ?? SpeedBandLearnedStat(ewmaWhPerKm: band.physicalPriorWhPerKm)
+        bandStat.trackedKm += distanceKm
+        bandStat.trackedWh += energyWh
+        if bandStat.trackedKm <= 6.0 {
+            let bWh = bandStat.trackedWh + band.physicalPriorWhPerKm * 0.8
+            let bKm = bandStat.trackedKm + 0.8
+            bandStat.ewmaWhPerKm = min(Self.maxReasonableWhPerKm, max(Self.minReasonableWhPerKm, bWh / bKm))
+        } else {
+            let bAlpha = min(0.30, distanceKm / 12.0)
+            bandStat.ewmaWhPerKm = bandStat.ewmaWhPerKm * (1.0 - bAlpha) + segmentWhPerKm * bAlpha
+        }
+        speedBandLearned[band.rawValue] = bandStat
+        lastCalibratedAt = Date()
+    }
+
+    /// 归档已完成的单次行程（保留最近 20 条）
+    mutating func archiveTrip(_ trip: RideTripRecord) {
+        guard trip.distanceKm >= 0.1 || trip.consumedWh >= 2.0 else { return }
+        if let idx = recentTrips.firstIndex(where: { $0.id == trip.id }) {
+            recentTrips[idx] = trip
+        } else {
+            recentTrips.insert(trip, at: 0)
+        }
+        if recentTrips.count > 20 {
+            recentTrips.removeLast(recentTrips.count - 20)
+        }
+    }
+
+    /// 计算当前工况下的有效能耗 (Wh/km)
+    func effectiveWhPerKm(currentSpeedKmh: Double? = nil, activeTrip: RideTripRecord? = nil) -> Double {
+        let baseRate = max(Self.minReasonableWhPerKm, min(Self.maxReasonableWhPerKm, ewmaWhPerKm))
+
+        // 如果正在骑行（速度 > 6 km/h），结合当前速度段实测能耗 + 本次行程实测能耗 + 长期学习值
+        if let speed = currentSpeedKmh, speed >= 6.0 {
+            let band = SpeedBand.classify(speedKmh: speed)
+            var liveRate = baseRate
+
+            if let bandStat = speedBandLearned[band.rawValue], bandStat.trackedKm >= 0.3 {
+                liveRate = 0.60 * bandStat.ewmaWhPerKm + 0.40 * baseRate
+            } else if let tripRate = activeTrip?.whPerKm, let tripKm = activeTrip?.distanceKm, tripKm >= 0.4 {
+                let tripWeight = min(0.65, tripKm / 3.0)
+                liveRate = tripWeight * tripRate + (1.0 - tripWeight) * baseRate
+            } else if totalTrackedKm >= 0.5 {
+                // 根据当前速度相对中速的物理风阻比例动态微调
+                let ratio = band.physicalPriorWhPerKm / SpeedBand.medium.physicalPriorWhPerKm
+                liveRate = baseRate * (0.45 + 0.55 * ratio)
+            }
+            return max(Self.minReasonableWhPerKm, min(Self.maxReasonableWhPerKm, liveRate))
+        }
+
+        // 停车/小组件展示：直接使用自学习综合平均能耗（若本次行程刚跑了 >= 1km，轻度融合）
+        if let tripRate = activeTrip?.whPerKm, let tripKm = activeTrip?.distanceKm, tripKm >= 1.0, totalTrackedKm < 15.0 {
+            return max(Self.minReasonableWhPerKm, min(Self.maxReasonableWhPerKm, 0.5 * tripRate + 0.5 * baseRate))
+        }
+        return baseRate
+    }
+
+    /// 自动估算剩余可行驶里程 (km)
+    func estimatedRangeKm(remainingWh: Double, currentSpeedKmh: Double? = nil, activeTrip: RideTripRecord? = nil) -> Int {
+        guard remainingWh > 1.0 else { return 0 }
+        let rate = effectiveWhPerKm(currentSpeedKmh: currentSpeedKmh, activeTrip: activeTrip)
+        return max(0, Int((remainingWh / rate).rounded()))
+    }
+
+    /// 自动估算满电总续航 (km)
+    func estimatedFullRangeKm(nominalWh: Double) -> Int {
+        guard nominalWh > 1.0 else { return 0 }
+        let rate = max(Self.minReasonableWhPerKm, min(Self.maxReasonableWhPerKm, ewmaWhPerKm))
+        return max(0, Int((nominalWh / rate).rounded()))
+    }
+
+    /// 生成低速/中速/高速三档真实续航估算
+    func scenarioRanges(remainingWh: Double) -> [RangeScenarioEstimate] {
+        let targets: [SpeedBand] = [.low, .medium, .high]
+        let scale = ewmaWhPerKm / Self.defaultPriorWhPerKm
+        return targets.map { band in
+            if let learned = speedBandLearned[band.rawValue], learned.trackedKm >= 0.4 {
+                let rate = max(Self.minReasonableWhPerKm, min(Self.maxReasonableWhPerKm, learned.ewmaWhPerKm))
+                let km = remainingWh > 1 ? max(0, Int((remainingWh / rate).rounded())) : 0
+                return RangeScenarioEstimate(band: band, whPerKm: rate, rangeKm: km, isLearned: true)
+            } else {
+                let rate = max(Self.minReasonableWhPerKm, min(Self.maxReasonableWhPerKm, band.physicalPriorWhPerKm * scale))
+                let km = remainingWh > 1 ? max(0, Int((remainingWh / rate).rounded())) : 0
+                return RangeScenarioEstimate(band: band, whPerKm: rate, rangeKm: km, isLearned: false)
+            }
+        }
+    }
+
+    var calibrationLabel: String {
+        if totalTrackedKm < 0.3 {
+            return "物理模型估算（骑行后自动校准）"
+        } else if totalTrackedKm < 5.0 {
+            return String(format: "自学习校准中（已采 %.1f km）", totalTrackedKm)
+        } else {
+            return String(format: "已精准校准（实测 %.1f km）", totalTrackedKm)
+        }
+    }
+
+    var isCalibrated: Bool {
+        totalTrackedKm >= 0.3
+    }
+}
+
+/// 软件电量计与 GPS 续航实时输出（写入 MultiBatteryState，主 App 与小组件共用）
+struct FuelGaugeSnapshot: Codable, Equatable {
+    /// 软件电量计精确剩余电量 (0.0...100.0%，0.1% 分辨率)
+    var preciseSOC: Double
+    /// 剩余可用能量 (Wh，基于电芯平台标称电压，不受瞬间加速压降干扰)
+    var remainingWh: Double
+    /// 满电总标称能量 (Wh)
+    var nominalWh: Double
+    /// 本次上电/运行期间软件积分实耗能量 (Wh)
+    var sessionConsumedWh: Double
+    /// 本次上电/运行期间软件积分实耗容量 (Ah)
+    var sessionConsumedAh: Double
+    /// 本次上电/运行期间充电/回充能量 (Wh)
+    var sessionChargedWh: Double
+    /// 自动计算的预计剩余续航 (km)
+    var estimatedRangeKm: Int
+    /// 自动计算的满电参考续航 (km)
+    var learnedFullRangeKm: Int
+    /// 当前采用的能耗系数 (Wh/km)
+    var effectiveWhPerKm: Double
+    /// 累计已用于校准的 GPS 里程 (km)
+    var calibrationKm: Double
+    /// 校准状态文案
+    var calibrationLabel: String
+    /// 当前 GPS 车速 (km/h)
+    var currentSpeedKmh: Double
+    /// 是否处于骑行状态
+    var isRiding: Bool
+    /// 当前实时行程（若正在骑行或刚停车未归档）
+    var activeTrip: RideTripRecord?
+    /// 预计按当前功率还可骑行分钟数（仅骑行放电时有效）
+    var estimatedRemainingMinutes: Int?
+}
+
 /// 单块锂电池（或合并后的电池组）实时快照，供主 App 与桌面/锁屏小组件共享
 struct BatterySnapshot: Codable, Equatable {
     /// 剩余电量百分比 (0...100)
     var soc: Int
+    /// 软件电量计高精度剩余电量 (0.0...100.0%，兼容旧数据可为 nil)
+    var preciseSOC: Double? = nil
     /// 总电压 (V)，72V 24串铁锂满电约 84~87.6V，标称 76.8V
     var voltage: Double
     /// 电流 (A)，正数为充电，负数为放电
@@ -58,6 +384,33 @@ struct BatterySnapshot: Codable, Equatable {
     var isDemoData: Bool
     /// 关联的蓝牙外设 UUID（兼容旧版本 JSON，允许为 nil）
     var peripheralUUID: String? = nil
+
+    /// 精确电量百分比（优先返回软件电量计 0.1% 精度值）
+    var displayPreciseSOC: Double {
+        if let preciseSOC {
+            return max(0.0, min(100.0, preciseSOC))
+        }
+        if nominalAh > 0, remainingAh >= 0, remainingAh <= nominalAh * 1.05 {
+            return max(0.0, min(100.0, (remainingAh / nominalAh) * 100.0))
+        }
+        return Double(max(0, min(100, soc)))
+    }
+
+    /// 单块磷酸铁锂标称平台总电压（24串 = 76.8V，自动适配实际串数）
+    var nominalPlatformVoltage: Double {
+        let cells = cellCount > 0 ? cellCount : (cellVoltages.isEmpty ? 24 : cellVoltages.count)
+        return Double(cells) * 3.20
+    }
+
+    /// 剩余能量 (Wh)
+    var estimatedRemainingWh: Double {
+        max(0, remainingAh) * nominalPlatformVoltage
+    }
+
+    /// 满电标称总能量 (Wh)
+    var estimatedNominalWh: Double {
+        (nominalAh > 0 ? nominalAh : 20.0) * nominalPlatformVoltage
+    }
 
     /// 实时功率 (W)
     var powerWatts: Double {
@@ -96,10 +449,10 @@ struct BatterySnapshot: Codable, Equatable {
         return Int(((maxV - minV) * 1000.0).rounded())
     }
 
-    /// 预估剩余续航 (km)
-    func estimatedRangeKm(fullRangeKm: Double) -> Int {
-        let clampedSOC = max(0, min(100, soc))
-        return Int((fullRangeKm * Double(clampedSOC) / 100.0).rounded())
+    /// 兜底物理续航估算 (km)，优先使用 FuelGaugeSnapshot.estimatedRangeKm
+    func fallbackEstimatedRangeKm(whPerKm: Double = LearnedEfficiencyProfile.defaultPriorWhPerKm) -> Int {
+        let rate = max(LearnedEfficiencyProfile.minReasonableWhPerKm, whPerKm)
+        return max(0, Int((estimatedRemainingWh / rate).rounded()))
     }
 
     /// 保护告警中文列表
@@ -152,6 +505,7 @@ struct BatterySnapshot: Codable, Equatable {
         let totalV = cells.reduce(0, +)
         return BatterySnapshot(
             soc: soc,
+            preciseSOC: Double(soc),
             voltage: (totalV * 100).rounded() / 100.0,
             current: charging ? 4.8 : 0.0,
             remainingAh: (20.0 * Double(soc) / 100.0 * 100).rounded() / 100.0,
@@ -191,7 +545,6 @@ struct BoundBatteryDevice: Codable, Identifiable, Equatable {
         return name
     }
 
-    /// 紧凑短标签（用于小组件分电池展示，例如 "YD5806" 或自定义别名）
     var compactLabel: String {
         let label = displayLabel
         if label.count <= 6 { return label }
@@ -213,10 +566,12 @@ struct BatteryPackRecord: Codable, Identifiable, Equatable {
     }
 }
 
-/// 多电池合并状态（主 App 写入共享存储，小组件直接读取并展示合并电量）
+/// 多电池合并状态（主 App 写入共享存储，小组件直接读取并展示合并电量与自学习续航）
 struct MultiBatteryState: Codable, Equatable {
     var packs: [BatteryPackRecord]
     var updatedAt: Date
+    /// 软件电量计 + GPS 自学习续航输出（兼容旧数据可为 nil）
+    var fuelGauge: FuelGaugeSnapshot? = nil
 
     var totalCount: Int {
         packs.count
@@ -234,7 +589,23 @@ struct MultiBatteryState: Codable, Equatable {
         !packs.isEmpty && packs.allSatisfy { $0.snapshot.isDemoData }
     }
 
-    /// 多电池间电压差 (V)，并联双电池接入前用于判断均衡情况
+    /// 预计剩余续航 (km)：优先采用 GPS 自学习软件电量计结果，否则用物理能量模型
+    var autoEstimatedRangeKm: Int {
+        if let fg = fuelGauge {
+            return fg.estimatedRangeKm
+        }
+        return mergedSnapshot?.fallbackEstimatedRangeKm() ?? 0
+    }
+
+    /// 精确合并 SOC (0.1% 精度)
+    var displayPreciseSOC: Double {
+        if let fg = fuelGauge {
+            return fg.preciseSOC
+        }
+        return mergedSnapshot?.displayPreciseSOC ?? 0
+    }
+
+    /// 多电池间电压差 (V)
     var packVoltageSpread: Double? {
         guard packs.count >= 2 else { return nil }
         let voltages = packs.map { $0.snapshot.voltage }.filter { $0 > 0 }
@@ -252,17 +623,16 @@ struct MultiBatteryState: Codable, Equatable {
         }
     }
 
-    /// 计算合并后的总电量快照：
-    /// - 电量 SOC：按各块标称容量 (Ah) 加权平均，避免虚标超过 100%
-    /// - 剩余容量 / 标称容量：多块电池求和（如 20Ah + 20Ah = 40Ah）
-    /// - 实时电流 / 功率：优先汇总在线或 90 秒内更新的电池电流（防止离线旧电流污染实时值）
-    /// - 总电压：并联电池母线电压取平均（优先在线/新鲜数据）
-    /// - 温度：汇总所有探头（maxTemperature 即全车最高温）
+    /// 计算合并后的总电量快照
     var mergedSnapshot: BatterySnapshot? {
         guard !packs.isEmpty else { return nil }
         if packs.count == 1, let only = packs.first {
             var snap = only.snapshot
             snap.deviceName = only.displayName
+            if let fg = fuelGauge {
+                snap.preciseSOC = fg.preciseSOC
+                snap.soc = Int(fg.preciseSOC.rounded())
+            }
             return snap
         }
 
@@ -270,15 +640,17 @@ struct MultiBatteryState: Codable, Equatable {
         let livePacks = packs.filter { $0.isConnected || now.timeIntervalSince($0.snapshot.updatedAt) <= 90 }
         let activeForInstant = livePacks.isEmpty ? packs : livePacks
 
-        // 容量加权合并 SOC
+        // 容量加权合并高精度 SOC
         let totalWeight = packs.reduce(0.0) { acc, pack in
             acc + (pack.snapshot.nominalAh > 0 ? pack.snapshot.nominalAh : 20.0)
         }
-        let weightedSOC = packs.reduce(0.0) { acc, pack in
+        let weightedPreciseSOC = packs.reduce(0.0) { acc, pack in
             let w = pack.snapshot.nominalAh > 0 ? pack.snapshot.nominalAh : 20.0
-            return acc + Double(max(0, min(100, pack.snapshot.soc))) * w
+            return acc + pack.snapshot.displayPreciseSOC * w
         }
-        let mergedSOC = totalWeight > 0 ? Int((weightedSOC / totalWeight).rounded()) : 0
+        let computedPreciseSOC = totalWeight > 0 ? (weightedPreciseSOC / totalWeight) : 0.0
+        let finalPreciseSOC = fuelGauge?.preciseSOC ?? computedPreciseSOC
+        let mergedSOC = Int(finalPreciseSOC.rounded())
 
         let totalRemainingAh = packs.reduce(0.0) { $0 + $1.snapshot.remainingAh }
         let totalNominalAh = packs.reduce(0.0) { acc, pack in
@@ -302,6 +674,7 @@ struct MultiBatteryState: Codable, Equatable {
 
         return BatterySnapshot(
             soc: max(0, min(100, mergedSOC)),
+            preciseSOC: max(0.0, min(100.0, (finalPreciseSOC * 10).rounded() / 10.0)),
             voltage: (avgVoltage * 100).rounded() / 100.0,
             current: (totalCurrent * 100).rounded() / 100.0,
             remainingAh: (totalRemainingAh * 100).rounded() / 100.0,
@@ -320,7 +693,7 @@ struct MultiBatteryState: Codable, Equatable {
         )
     }
 
-    /// 双电池合并演示样本
+    /// 双电池合并演示样本（含软件电量计 + GPS 分速能耗演示）
     static func demoDualSample(soc1: Int = 88, soc2: Int = 84, charging: Bool = false) -> MultiBatteryState {
         let now = Date()
         let p1 = BatteryPackRecord(
@@ -345,14 +718,55 @@ struct MultiBatteryState: Codable, Equatable {
             ),
             isConnected: true
         )
-        return MultiBatteryState(packs: [p1, p2], updatedAt: now)
+        let avgSOC = Double(soc1 + soc2) / 2.0
+        let nominalWh = 40.0 * 76.8
+        let remainingWh = nominalWh * (avgSOC / 100.0)
+        let whPerKm = 34.5
+        let demoTrip = RideTripRecord(
+            startedAt: now.addingTimeInterval(-1420),
+            updatedAt: now,
+            distanceKm: 13.6,
+            movingSeconds: 1240,
+            totalSeconds: 1420,
+            consumedWh: 469.2,
+            consumedAh: 6.11,
+            regenWh: 0,
+            startSOC: min(100, avgSOC + 14.0),
+            endSOC: avgSOC,
+            maxSpeedKmh: 58.4,
+            speedBands: [
+                SpeedBand.idle.rawValue: SpeedBandStats(durationSeconds: 180, distanceKm: 0.05, energyWh: 4.2),
+                SpeedBand.low.rawValue: SpeedBandStats(durationSeconds: 260, distanceKm: 1.35, energyWh: 32.0),
+                SpeedBand.medium.rawValue: SpeedBandStats(durationSeconds: 620, distanceKm: 6.80, energyWh: 215.0),
+                SpeedBand.high.rawValue: SpeedBandStats(durationSeconds: 360, distanceKm: 5.40, energyWh: 218.0)
+            ]
+        )
+        let fg = FuelGaugeSnapshot(
+            preciseSOC: avgSOC,
+            remainingWh: remainingWh,
+            nominalWh: nominalWh,
+            sessionConsumedWh: 469.2,
+            sessionConsumedAh: 6.11,
+            sessionChargedWh: 0,
+            estimatedRangeKm: Int((remainingWh / whPerKm).rounded()),
+            learnedFullRangeKm: Int((nominalWh / whPerKm).rounded()),
+            effectiveWhPerKm: whPerKm,
+            calibrationKm: 13.6,
+            calibrationLabel: "演示数据 · 34.5 Wh/km",
+            currentSpeedKmh: charging ? 0 : 38.2,
+            isRiding: !charging,
+            activeTrip: demoTrip,
+            estimatedRemainingMinutes: charging ? nil : 118
+        )
+        return MultiBatteryState(packs: [p1, p2], updatedAt: now, fuelGauge: fg)
     }
 }
 
 /// 用户配置（存储于共享容器，供主 App 与小组件共享）
 struct BatteryUserSettings: Codable, Equatable {
     var displayName: String = "JTM黄金锂电"
-    var fullRangeKm: Double = 65.0
+    /// 已废弃的手动续航字段（仅保留解码兼容性，不再需要用户手动输入）
+    var fullRangeKm: Double = 80.0
     /// 已绑定的蓝牙电池列表（支持双电池/多电池自动重连与合并显示）
     var boundDevices: [BoundBatteryDevice] = []
     /// 兼容旧版本的单设备字段
@@ -369,7 +783,7 @@ struct BatteryUserSettings: Codable, Equatable {
 
     init(
         displayName: String = "JTM黄金锂电",
-        fullRangeKm: Double = 65.0,
+        fullRangeKm: Double = 80.0,
         boundDevices: [BoundBatteryDevice] = [],
         savedPeripheralUUID: String? = nil,
         savedPeripheralName: String? = nil
@@ -384,18 +798,18 @@ struct BatteryUserSettings: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.displayName = try container.decodeIfPresent(String.self, forKey: .displayName) ?? "JTM黄金锂电"
-        self.fullRangeKm = try container.decodeIfPresent(Double.self, forKey: .fullRangeKm) ?? 65.0
+        self.fullRangeKm = try container.decodeIfPresent(Double.self, forKey: .fullRangeKm) ?? 80.0
         self.savedPeripheralUUID = try container.decodeIfPresent(String.self, forKey: .savedPeripheralUUID)
         self.savedPeripheralName = try container.decodeIfPresent(String.self, forKey: .savedPeripheralName)
         var devices = try container.decodeIfPresent([BoundBatteryDevice].self, forKey: .boundDevices) ?? []
 
-        // 自动迁移旧版单设备绑定记录到 boundDevices
         if devices.isEmpty, let legacyID = savedPeripheralUUID, !legacyID.isEmpty {
             devices.append(
                 BoundBatteryDevice(
                     id: legacyID,
                     name: savedPeripheralName ?? "JTM电池",
                     alias: nil,
+                    preferredServiceUUID: nil,
                     addedAt: Date()
                 )
             )

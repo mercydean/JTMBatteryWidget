@@ -158,6 +158,11 @@ final class BLEBatteryManager: NSObject, ObservableObject {
     @Published var debugLogs: [String] = []
     @Published var lastErrorMessage: String?
 
+    /// 高精度软件电量计（梯形积分 + 硬件库仑计融合）
+    let fuelGauge = SoftwareFuelGauge()
+    /// GPS 骑行记录、速度段能耗分析与自学习续航引擎
+    let rideTelemetry = RideTelemetryManager()
+
     /// 兼容视图读取合并后的总快照
     var snapshot: BatterySnapshot? {
         multiState?.mergedSnapshot
@@ -169,6 +174,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
     private var manualDisconnectIDs: Set<UUID> = []
 
     private var pollTimer: Timer?
+    private var currentForegroundPollInterval: TimeInterval = 2.5
     private var assistScanDelayWork: DispatchWorkItem?
     private var autoScanStopWork: DispatchWorkItem?
     private var isUserScanning: Bool = false
@@ -209,6 +215,9 @@ final class BLEBatteryManager: NSObject, ObservableObject {
 
         let store = SharedBatteryStore.shared
         log("无感蓝牙引擎初始化 | 已绑定 \(settings.boundDevices.count) 块电池 | 共享通道: \(store.sharedChannelSummary)")
+        rideTelemetry.onTelemetryUpdated = { [weak self] in
+            self?.refreshFuelGaugeProjectionFromTelemetry()
+        }
         refreshAggregateConnectionState()
     }
 
@@ -315,6 +324,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
 
         packConnectionStates.removeValue(forKey: idString)
         packRSSIs.removeValue(forKey: idString)
+        fuelGauge.removePack(packID: idString)
 
         if var current = multiState {
             current.packs.removeAll(where: { $0.id == idString })
@@ -485,11 +495,10 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         }
     }
 
-    func updateSettings(displayName: String, fullRangeKm: Double) {
+    func updateSettings(displayName: String) {
         settings.displayName = displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "JTM黄金锂电"
             : displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        settings.fullRangeKm = max(10, min(500, fullRangeKm))
         SharedBatteryStore.shared.saveSettings(settings)
         forceReloadWidgets(reason: "更新设置")
         log("已保存设置并通知小组件刷新")
@@ -1038,9 +1047,27 @@ final class BLEBatteryManager: NSObject, ObservableObject {
     }
 
     private func startForegroundPolling() {
+        let desiredInterval: TimeInterval = isHighRateSamplingNeeded ? 1.0 : 2.5
+        currentForegroundPollInterval = desiredInterval
         pollTimer?.invalidate()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
+        pollTimer = Timer.scheduledTimer(withTimeInterval: desiredInterval, repeats: true) { [weak self] _ in
             self?.performPollingTick(isBackground: false)
+        }
+    }
+
+    /// 骑行或充放电时自动提速至 1Hz（每秒采样）保证软件电量计梯形积分精度，驻车空闲时降回 2.5s 省电
+    private var isHighRateSamplingNeeded: Bool {
+        if rideTelemetry.isActivelyRiding { return true }
+        let totalI = abs(multiState?.mergedSnapshot?.current ?? 0)
+        return totalI >= 0.5
+    }
+
+    private func adjustForegroundPollingRateIfNeeded() {
+        guard isInForeground, pollTimer != nil else { return }
+        let desired: TimeInterval = isHighRateSamplingNeeded ? 1.0 : 2.5
+        if abs(desired - currentForegroundPollInterval) > 0.1 {
+            log("采样率自动切换至 \(desired == 1.0 ? "1Hz 高精度模式" : "0.4Hz 待机省电模式")")
+            startForegroundPolling()
         }
     }
 
@@ -1089,7 +1116,8 @@ final class BLEBatteryManager: NSObject, ObservableObject {
 
                 session.pollStep += 1
                 enqueueCommand(.basicInfo, for: session, urgent: false)
-                if !isBackground && session.pollStep % 5 == 0 {
+                let cellModulo = currentForegroundPollInterval <= 1.2 ? 12 : 5
+                if !isBackground && session.pollStep % cellModulo == 0 {
                     enqueueCommand(.cellVoltages, for: session, urgent: false)
                 }
 
@@ -1151,11 +1179,20 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         let label = boundDevice(for: session.id)?.displayLabel ?? session.displayName
         let now = Date()
 
+        // 1. 送入高精度软件库仑/能量电量计进行梯形积分与 0.1% 电量融合
+        let delta = fuelGauge.ingest(
+            packID: idString,
+            info: info,
+            fallbackCellCount: cellVoltages.count,
+            timestamp: now
+        )
+
         let packSnapshot = BatterySnapshot(
-            soc: info.soc,
+            soc: Int(delta.packPreciseSOC.rounded()),
+            preciseSOC: (delta.packPreciseSOC * 10.0).rounded() / 10.0,
             voltage: info.voltage,
             current: info.current,
-            remainingAh: info.remainingAh,
+            remainingAh: (delta.packPreciseRemainingAh * 100.0).rounded() / 100.0,
             nominalAh: info.nominalAh > 0 ? info.nominalAh : 20.0,
             cycleCount: info.cycleCount,
             temperatures: info.temperatures,
@@ -1189,13 +1226,49 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             (orderMap[lhs.id] ?? Int.max) < (orderMap[rhs.id] ?? Int.max)
         }
 
-        let newState = MultiBatteryState(packs: existingPacks, updatedAt: now)
+        // 2. 汇总多电池精准总电量、总 Wh 与实时功率，喂给 GPS 自学习续航引擎
+        let totals = fuelGauge.combinedTotals(packs: existingPacks)
+        let livePacks = existingPacks.filter { $0.isConnected || now.timeIntervalSince($0.snapshot.updatedAt) <= 90 }
+        let activePacks = livePacks.isEmpty ? existingPacks : livePacks
+        let totalCurrent = activePacks.reduce(0.0) { $0 + $1.snapshot.current }
+        let totalPower = activePacks.reduce(0.0) { $0 + $1.snapshot.powerWatts }
+
+        let anyOnline = existingPacks.contains(where: { $0.isConnected })
+        let allBoundOnline: Bool = {
+            guard !settings.boundDevices.isEmpty else { return anyOnline }
+            return settings.boundDevices.allSatisfy { bound in
+                guard let uuid = UUID(uuidString: bound.id) else { return false }
+                return sessions[uuid]?.rawState == .connected
+            }
+        }()
+
+        rideTelemetry.ingestBatterySample(
+            dischargedWh: delta.dischargedWh,
+            dischargedAh: delta.dischargedAh,
+            chargedWh: delta.chargedWh,
+            dtSeconds: delta.dtSeconds,
+            totalCurrent: totalCurrent,
+            totalPowerWatts: totalPower,
+            mergedPreciseSOC: totals.preciseSOC,
+            anyPackOnline: anyOnline,
+            allBoundOnline: allBoundOnline
+        )
+
+        let fgSnapshot = rideTelemetry.buildFuelGaugeSnapshot(
+            gauge: fuelGauge,
+            mergedPreciseSOC: totals.preciseSOC,
+            totalRemainingWh: totals.remainingWh,
+            totalNominalWh: totals.nominalWh
+        )
+
+        let newState = MultiBatteryState(packs: existingPacks, updatedAt: now, fuelGauge: fgSnapshot)
         self.multiState = newState
         SharedBatteryStore.shared.saveMultiState(newState)
+        adjustForegroundPollingRateIfNeeded()
 
-        let mergedSOC = newState.mergedSnapshot?.soc ?? -1
+        let mergedSOC = Int(totals.preciseSOC.rounded())
         let packSOCSignature = existingPacks.map { "\($0.id):\($0.snapshot.soc)" }.joined(separator: ",")
-        let signature = "\(mergedSOC)|\(existingPacks.count)|\(packSOCSignature)"
+        let signature = "\(mergedSOC)|\(fgSnapshot.estimatedRangeKm)|\(existingPacks.count)|\(packSOCSignature)"
         let signatureChanged = (signature != lastWidgetSignature)
         let intervalElapsed = now.timeIntervalSince(lastWidgetReloadAt) >= (isInForeground ? 30.0 : 180.0)
 
@@ -1203,7 +1276,29 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             WidgetCenter.shared.reloadAllTimelines()
             lastWidgetReloadAt = now
             lastWidgetSignature = signature
-            log("已同步小组件: 合并 \(mergedSOC)% (\(existingPacks.count)块电池)")
+            log("已同步小组件: 合并 \(String(format: "%.1f", totals.preciseSOC))% / 续航 \(fgSnapshot.estimatedRangeKm)km (\(String(format: "%.1f", fgSnapshot.effectiveWhPerKm))Wh/km)")
+        }
+    }
+
+    private func refreshFuelGaugeProjectionFromTelemetry() {
+        guard var current = multiState, !current.packs.isEmpty, !current.isDemoData else { return }
+        let totals = fuelGauge.combinedTotals(packs: current.packs)
+        let fgSnapshot = rideTelemetry.buildFuelGaugeSnapshot(
+            gauge: fuelGauge,
+            mergedPreciseSOC: totals.preciseSOC,
+            totalRemainingWh: totals.remainingWh,
+            totalNominalWh: totals.nominalWh
+        )
+        let oldRange = current.fuelGauge?.estimatedRangeKm
+        current.fuelGauge = fgSnapshot
+        current.updatedAt = Date()
+        self.multiState = current
+        SharedBatteryStore.shared.saveMultiState(current)
+        adjustForegroundPollingRateIfNeeded()
+
+        if oldRange != fgSnapshot.estimatedRangeKm, Date().timeIntervalSince(lastWidgetReloadAt) >= 20.0 {
+            WidgetCenter.shared.reloadAllTimelines()
+            lastWidgetReloadAt = Date()
         }
     }
 

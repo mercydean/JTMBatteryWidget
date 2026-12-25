@@ -3,6 +3,7 @@ import UIKit
 
 struct ContentView: View {
     @EnvironmentObject private var bleManager: BLEBatteryManager
+    @EnvironmentObject private var rideTelemetry: RideTelemetryManager
 
     @State private var showScannerSheet = false
     @State private var showSettingsSheet = false
@@ -29,8 +30,9 @@ struct ContentView: View {
                         }
 
                         metricsGrid(snap: merged, state: state)
+                        rideAndRangeAnalyticsCard(snap: merged, state: state)
 
-                        // 多电池分块明细卡片（支持 2 块或更多电池同时查看与独立管理）
+                        // 多电池分块明细卡片
                         if state.packs.count >= 2 || bleManager.settings.boundDevices.count >= 2 {
                             packsBreakdownSection(state: state)
                         } else {
@@ -83,6 +85,7 @@ struct ContentView: View {
             .sheet(isPresented: $showSettingsSheet) {
                 SettingsAndDebugSheet()
                     .environmentObject(bleManager)
+                    .environmentObject(rideTelemetry)
             }
         }
     }
@@ -144,12 +147,13 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Hero Battery Card (Merged SOC)
+    // MARK: - Hero Battery Card (0.1% Precision Fuel Gauge + Self-Learned Range)
 
     private var heroBatteryCard: some View {
         let state = bleManager.multiState
         let snap = state?.mergedSnapshot
-        let soc = snap?.soc ?? 0
+        let fg = state?.fuelGauge
+        let preciseSOC = state?.displayPreciseSOC ?? 0
         let accent = snap?.accentColor ?? goldColor
         let packCount = state?.packs.count ?? bleManager.settings.boundDevices.count
 
@@ -157,13 +161,13 @@ struct ContentView: View {
             if let snap, packCount >= 2 {
                 return "\(packCount)块电池合并 · 72V \(String(format: "%.0f", snap.nominalAh))Ah"
             } else if let snap {
-                return "72V \(String(format: "%.0f", snap.nominalAh))Ah · 磷酸铁锂"
+                return "72V \(String(format: "%.0f", snap.nominalAh))Ah · 软件电量计"
             } else {
-                return "72V 磷酸铁锂 · 支持双电合并"
+                return "72V 磷酸铁锂 · 软件电量计 + GPS续航"
             }
         }()
 
-        return VStack(spacing: 16) {
+        return VStack(spacing: 15) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
@@ -198,12 +202,12 @@ struct ContentView: View {
                 }
             }
 
-            // 环形合并电量仪表
+            // 环形高精度电量仪表（0.1% 分辨率 + 自学习续航）
             ZStack {
                 Circle()
                     .stroke(Color.white.opacity(0.08), lineWidth: 16)
                 Circle()
-                    .trim(from: 0, to: CGFloat(max(0, min(100, soc))) / 100.0)
+                    .trim(from: 0, to: CGFloat(max(0, min(100, preciseSOC))) / 100.0)
                     .stroke(
                         AngularGradient(
                             gradient: Gradient(colors: [accent.opacity(0.65), accent]),
@@ -212,26 +216,35 @@ struct ContentView: View {
                         style: StrokeStyle(lineWidth: 16, lineCap: .round)
                     )
                     .rotationEffect(.degrees(-90))
-                    .animation(.easeInOut(duration: 0.5), value: soc)
+                    .animation(.easeInOut(duration: 0.35), value: preciseSOC)
 
-                VStack(spacing: 4) {
+                VStack(spacing: 3) {
                     if packCount >= 2 {
-                        Text("合并电量")
+                        Text("精准合并电量")
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(.secondary)
                     }
-                    HStack(alignment: .firstTextBaseline, spacing: 2) {
-                        Text(snap != nil ? "\(soc)" : "--")
-                            .font(.system(size: 52, weight: .bold, design: .rounded))
+                    HStack(alignment: .firstTextBaseline, spacing: 1) {
+                        Text(snap != nil ? String(format: "%.1f", preciseSOC) : "--")
+                            .font(.system(size: 44, weight: .bold, design: .rounded).monospacedDigit())
                             .foregroundStyle(.white)
+                            .minimumScaleFactor(0.8)
                         Text("%")
                             .font(.title3.weight(.semibold))
                             .foregroundStyle(.secondary)
                     }
-                    if let snap {
-                        Text("预估续航 \(snap.estimatedRangeKm(fullRangeKm: bleManager.settings.fullRangeKm)) km")
-                            .font(.subheadline.weight(.medium))
+                    if let state {
+                        let rangeKm = state.autoEstimatedRangeKm
+                        Text("预计续航 \(rangeKm) km")
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(goldColor)
+                        if let fg {
+                            let remWh = Int(fg.remainingWh.rounded())
+                            let nomWh = Int(fg.nominalWh.rounded())
+                            Text("\(remWh) / \(nomWh) Wh · \(String(format: "%.1f", fg.effectiveWhPerKm)) Wh/km")
+                                .font(.system(size: 10).monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.68))
+                        }
                     } else {
                         Text("点击左上角扫描绑定")
                             .font(.caption)
@@ -239,10 +252,10 @@ struct ContentView: View {
                     }
                 }
             }
-            .frame(width: 192, height: 192)
-            .padding(.vertical, 4)
+            .frame(width: 204, height: 204)
+            .padding(.vertical, 2)
 
-            // 多电池时在主卡片底部展示分块电量胶囊
+            // 多电池时在主卡片底部展示分块 0.1% 电量胶囊
             if let state, state.packs.count >= 2 {
                 HStack(spacing: 8) {
                     ForEach(state.packs) { pack in
@@ -257,7 +270,7 @@ struct ContentView: View {
                                 .foregroundStyle(.white.opacity(0.8))
                                 .lineLimit(1)
                             Spacer(minLength: 2)
-                            Text("\(pack.snapshot.soc)%")
+                            Text(String(format: "%.1f%%", pack.snapshot.displayPreciseSOC))
                                 .font(.caption.weight(.bold).monospacedDigit())
                                 .foregroundStyle(pack.snapshot.accentColor)
                         }
@@ -270,15 +283,19 @@ struct ContentView: View {
 
             if let snap {
                 HStack {
-                    Label("上次同步：\(snap.updatedAt.formatted(.dateTime.hour().minute().second()))", systemImage: "clock")
-                        .font(.caption)
+                    Label("同步 \(snap.updatedAt.formatted(.dateTime.hour().minute().second()))", systemImage: "clock")
+                        .font(.caption2)
                         .foregroundStyle(.secondary)
-
                     Spacer()
-
-                    Text("\(snap.cellCount > 0 ? "\(snap.cellCount)串" : "24串") · 总 \(String(format: "%.1f", snap.nominalAh))Ah")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    if let fg {
+                        Text(fg.calibrationLabel)
+                            .font(.caption2)
+                            .foregroundStyle(fg.calibrationKm >= 0.3 ? .green : .secondary)
+                    } else {
+                        Text("\(snap.cellCount > 0 ? "\(snap.cellCount)串" : "24串") · 总 \(String(format: "%.1f", snap.nominalAh))Ah")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
         }
@@ -302,6 +319,8 @@ struct ContentView: View {
     private func metricsGrid(snap: BatterySnapshot, state: MultiBatteryState) -> some View {
         let columns = [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
         let voltageSub: String? = state.packVoltageSpread.map { String(format: "双电压差 %.2f V", $0) }
+        let remWh = state.fuelGauge?.remainingWh ?? snap.estimatedRemainingWh
+        let nomWh = state.fuelGauge?.nominalWh ?? snap.estimatedNominalWh
 
         return LazyVGrid(columns: columns, spacing: 12) {
             metricTile(
@@ -313,15 +332,15 @@ struct ContentView: View {
             )
             metricTile(
                 title: state.isMultiPack ? "合并电流 / 总功率" : "实时电流 / 功率",
-                value: String(format: "%+.1f A", snap.current),
+                value: String(format: "%+.2f A", snap.current),
                 subtitle: String(format: "%.0f W", abs(snap.powerWatts)),
                 icon: "gauge.with.needle.fill",
                 tint: snap.accentColor
             )
             metricTile(
-                title: state.isMultiPack ? "合并剩余容量" : "剩余容量",
-                value: String(format: "%.2f Ah", snap.remainingAh),
-                subtitle: String(format: "总标称 %.1f Ah", snap.nominalAh),
+                title: state.isMultiPack ? "剩余能量 / 容量" : "剩余容量",
+                value: String(format: "%.0f Wh", remWh),
+                subtitle: String(format: "%.2f / %.1f Ah · 满电 %.0f Wh", snap.remainingAh, snap.nominalAh, nomWh),
                 icon: "battery.100",
                 tint: .green
             )
@@ -351,11 +370,204 @@ struct ContentView: View {
                 Text(subtitle)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
         .background(cardBG, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    // MARK: - GPS Ride & Self-Learning Range Analytics Card
+
+    private func rideAndRangeAnalyticsCard(snap: BatterySnapshot, state: MultiBatteryState) -> some View {
+        let fg = state.fuelGauge
+        let trip = state.isDemoData ? fg?.activeTrip : (rideTelemetry.activeTrip ?? rideTelemetry.efficiencyProfile.recentTrips.first)
+        let isShowingCurrentTrip = state.isDemoData || (rideTelemetry.activeTrip != nil)
+        let remWh = fg?.remainingWh ?? snap.estimatedRemainingWh
+        let scenarios = rideTelemetry.efficiencyProfile.scenarioRanges(remainingWh: remWh)
+        let fullKm = fg?.learnedFullRangeKm ?? rideTelemetry.efficiencyProfile.estimatedFullRangeKm(nominalWh: fg?.nominalWh ?? snap.estimatedNominalWh)
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                HStack(spacing: 6) {
+                    Image(systemName: "location.north.circle.fill")
+                        .foregroundStyle(rideTelemetry.isTrackingGPS ? .green : goldColor)
+                    Text("GPS 骑行计与自学习续航")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                }
+                Spacer()
+                if !rideTelemetry.hasLocationPermission {
+                    Button("开启 GPS") {
+                        rideTelemetry.requestLocationPermission()
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(goldColor, in: Capsule())
+                } else if rideTelemetry.activeTrip != nil {
+                    Button("结束行程") {
+                        rideTelemetry.endCurrentTrip()
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Color.orange.opacity(0.16), in: Capsule())
+                } else {
+                    Button("开始记录") {
+                        rideTelemetry.startTripManually()
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(goldColor)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(goldColor.opacity(0.15), in: Capsule())
+                }
+            }
+
+            // 1. 多速度工况续航预测（免手动输入）
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("各速度工况预计剩余续航")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("推算满电 ≈ \(fullKm) km")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(goldColor)
+                }
+
+                HStack(spacing: 8) {
+                    ForEach(scenarios) { item in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(item.band.title)
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.75))
+                            Text("\(item.rangeKm) km")
+                                .font(.subheadline.weight(.bold).monospacedDigit())
+                                .foregroundStyle(.white)
+                            Text(String(format: "%.0fWh/km%@", item.whPerKm, item.isLearned ? "·实测" : ""))
+                                .font(.system(size: 9).monospacedDigit())
+                                .foregroundStyle(item.isLearned ? .green : .secondary)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                }
+            }
+
+            // 2. 实时车速 / 本次（或上次）骑行消耗统计
+            Divider().overlay(Color.white.opacity(0.08))
+
+            if let trip {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text(isShowingCurrentTrip ? "本次骑行实测" : "上次骑行实测")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                        if rideTelemetry.isTrackingGPS {
+                            Text(String(format: "实时 %.1f km/h", rideTelemetry.currentSpeedKmh))
+                                .font(.caption2.weight(.bold).monospacedDigit())
+                                .foregroundStyle(.green)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Color.green.opacity(0.16), in: Capsule())
+                        }
+                        Spacer()
+                        if let mins = fg?.estimatedRemainingMinutes, isShowingCurrentTrip {
+                            Text("当前功率可骑 ≈\(mins)分")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(goldColor)
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        packMiniStat(label: "行驶里程", value: String(format: "%.2f km", trip.distanceKm))
+                        packMiniStat(label: "骑行时长", value: RideTripRecord.formatDuration(max(trip.movingSeconds, trip.totalSeconds)))
+                        packMiniStat(label: "均速 / 极速", value: String(format: "%.1f / %.0f", trip.avgSpeedKmh, trip.maxSpeedKmh))
+                    }
+
+                    HStack(spacing: 10) {
+                        packMiniStat(
+                            label: "实耗电量",
+                            value: String(format: "%.1f Wh", trip.netConsumedWh)
+                        )
+                        packMiniStat(
+                            label: "耗电 Ah / %",
+                            value: String(format: "%.2fAh · %.1f%%", trip.consumedAh, trip.socUsed)
+                        )
+                        packMiniStat(
+                            label: "实测能耗",
+                            value: trip.whPerKm.map { String(format: "%.1f Wh/km", $0) } ?? "--"
+                        )
+                    }
+
+                    // 3. 分速度区间：按什么速度跑了多久、跑了多远、用了多少电
+                    let activeBands = SpeedBand.allCases.filter { band in
+                        let st = trip.stats(for: band)
+                        return st.durationSeconds >= 1 || st.distanceKm >= 0.01 || st.energyWh >= 0.2
+                    }
+
+                    if !activeBands.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("分速度段耗时与耗电")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.top, 2)
+
+                            let maxDur = max(1.0, activeBands.map { trip.stats(for: $0).durationSeconds }.max() ?? 1.0)
+                            ForEach(activeBands) { band in
+                                let st = trip.stats(for: band)
+                                VStack(spacing: 3) {
+                                    HStack {
+                                        Text("\(band.title) (\(band.rangeText))")
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundStyle(.white.opacity(0.9))
+                                        Spacer()
+                                        Text("\(RideTripRecord.formatDuration(st.durationSeconds)) · \(String(format: "%.2fkm", st.distanceKm)) · \(String(format: "%.1fWh", st.energyWh))")
+                                            .font(.system(size: 10).monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    GeometryReader { geo in
+                                        ZStack(alignment: .leading) {
+                                            Capsule().fill(Color.white.opacity(0.08))
+                                            Capsule()
+                                                .fill(speedBandColor(band))
+                                                .frame(width: max(4, geo.size.width * CGFloat(st.durationSeconds / maxDur)))
+                                        }
+                                    }
+                                    .frame(height: 4)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                Text(rideTelemetry.hasLocationPermission
+                     ? "拧电门骑行时会自动启动 1Hz 软件电量计与 GPS 统计，自动记录里程、速度段耗时并校准真实续航（停车 2 分钟后自动休眠 GPS 省电）。"
+                     : "点击右上角「开启 GPS」授权定位后，骑行时自动记录车速、里程与真实耗电，彻底告别手动估算续航。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineSpacing(3)
+            }
+        }
+        .padding(14)
+        .background(cardBG, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private func speedBandColor(_ band: SpeedBand) -> Color {
+        switch band {
+        case .idle: return .gray
+        case .low: return .green
+        case .medium: return .cyan
+        case .high: return .orange
+        case .sprint: return .red
+        }
     }
 
     // MARK: - Multi-Pack Breakdown Section
@@ -380,7 +592,6 @@ struct ContentView: View {
                 singlePackCard(pack: pack)
             }
 
-            // 展示已绑定但尚未回传过数据的电池
             let reportedIDs = Set(state.packs.map { $0.id })
             let pendingBound = bleManager.settings.boundDevices.filter { !reportedIDs.contains($0.id) }
             ForEach(pendingBound) { bound in
@@ -418,26 +629,25 @@ struct ContentView: View {
                     }
                 }
                 Spacer()
-                Text("\(snap.soc)%")
+                Text(String(format: "%.1f%%", snap.displayPreciseSOC))
                     .font(.title3.weight(.bold).monospacedDigit())
                     .foregroundStyle(snap.accentColor)
             }
 
-            // 单块电量进度条
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.white.opacity(0.1))
                     Capsule()
                         .fill(snap.accentColor)
-                        .frame(width: max(6, geo.size.width * CGFloat(max(0, min(100, snap.soc))) / 100.0))
+                        .frame(width: max(6, geo.size.width * CGFloat(max(0, min(100, snap.displayPreciseSOC))) / 100.0))
                 }
             }
             .frame(height: 6)
 
             HStack(spacing: 12) {
                 packMiniStat(label: "电压", value: String(format: "%.2fV", snap.voltage))
-                packMiniStat(label: "电流", value: String(format: "%+.1fA", snap.current))
-                packMiniStat(label: "容量", value: String(format: "%.1f/%.0fAh", snap.remainingAh, snap.nominalAh))
+                packMiniStat(label: "电流", value: String(format: "%+.2fA", snap.current))
+                packMiniStat(label: "容量", value: String(format: "%.2f/%.0fAh", snap.remainingAh, snap.nominalAh))
                 packMiniStat(label: "温度", value: snap.maxTemperature.map { String(format: "%.1f°C", $0) } ?? "--")
             }
 
@@ -500,6 +710,8 @@ struct ContentView: View {
             Text(value)
                 .font(.caption.weight(.semibold).monospacedDigit())
                 .foregroundStyle(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -660,11 +872,11 @@ struct ContentView: View {
 
     private var emptyGuideCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("首次使用步骤（支持双电池合并）")
+            Text("首次使用步骤（双电池合并 + GPS 精准续航）")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.white)
 
-            Text("1. 靠近电动车（约 5 米内），点下方「扫描添加电池」，依次点选您的两块电池（如 YD580608A8 和 YD57291C53）。\n2. 两块电池会同时保持连接并自动合并总电量、总容量与电流，断线后靠近会自动重连。\n3. 也可以先写入双电池演示数据，立刻检查桌面与锁屏小组件显示。")
+            Text("1. 靠近电动车点下方「扫描添加电池」，连续点选两块电池（如 YD580608A8、YD57291C53）。\n2. 骑行时自动以 1Hz 采样积分精确耗电（Wh/Ah），结合 GPS 自动统计各车速耗时并校准真实续航，无需手动填写满电续航。\n3. 也可先点右侧写入双电演示数据，立即预览主界面与桌面小组件。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineSpacing(4)
@@ -708,8 +920,8 @@ struct ContentView: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.white)
                 Text(store.hasAnySharedChannel
-                     ? "当前通道：\(store.sharedChannelSummary)。长按主屏幕或锁屏添加「JTM黄金锂电」即可实时显示合并电量。"
-                     : "当前签名未授予 App Group 或共享 Keychain，小组件无法读取数据。请点击右上角齿轮查看「共享通道诊断」，并建议使用 SideStore（保留扩展）重新安装。")
+                     ? "当前通道：\(store.sharedChannelSummary)。长按主屏幕或锁屏添加「JTM黄金锂电」即可实时显示合并电量与自学习续航。"
+                     : "当前签名未授予 App Group 或共享 Keychain，小组件无法读取数据。请点击右上角齿轮查看「共享通道诊断」。")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -848,10 +1060,10 @@ struct BLEScannerSheet: View {
 
 struct SettingsAndDebugSheet: View {
     @EnvironmentObject private var bleManager: BLEBatteryManager
+    @EnvironmentObject private var rideTelemetry: RideTelemetryManager
     @Environment(\.dismiss) private var dismiss
 
     @State private var displayName: String = ""
-    @State private var fullRangeText: String = ""
     @State private var copiedToast = false
     @State private var editingAliasFor: BoundBatteryDevice?
     @State private var aliasDraft: String = ""
@@ -859,19 +1071,61 @@ struct SettingsAndDebugSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("电池组参数与小组件显示") {
+                Section("显示名称") {
                     TextField("显示名称", text: $displayName)
-                    HStack {
-                        Text("满电参考总续航 (km)")
-                        Spacer()
-                        TextField("120", text: $fullRangeText)
-                            .keyboardType(.decimalPad)
-                            .multilineTextAlignment(.trailing)
-                            .frame(width: 80)
+                    Button("保存名称并刷新小组件") {
+                        bleManager.updateSettings(displayName: displayName)
                     }
-                    Button("保存设置并刷新小组件") {
-                        let range = Double(fullRangeText) ?? 65.0
-                        bleManager.updateSettings(displayName: displayName, fullRangeKm: range)
+                }
+
+                Section {
+                    let profile = rideTelemetry.efficiencyProfile
+                    LabeledContent("校准状态", value: profile.calibrationLabel)
+                    LabeledContent("综合能耗", value: String(format: "%.1f Wh/km", profile.ewmaWhPerKm))
+                    LabeledContent("累计采样里程", value: String(format: "%.2f km", profile.totalTrackedKm))
+                    if let nomWh = bleManager.multiState?.fuelGauge?.nominalWh ?? bleManager.multiState?.mergedSnapshot?.estimatedNominalWh {
+                        LabeledContent("自动推算满电续航", value: "≈ \(profile.estimatedFullRangeKm(nominalWh: nomWh)) km")
+                    }
+                    if !rideTelemetry.hasLocationPermission {
+                        Button("授权 GPS 定位（开启自动续航校准）") {
+                            rideTelemetry.requestLocationPermission()
+                        }
+                    }
+                    Button("重置自学习能耗数据", role: .destructive) {
+                        rideTelemetry.resetLearnedProfile()
+                    }
+                } header: {
+                    Text("GPS 自学习续航模型（全自动，无需手动输入）")
+                } footer: {
+                    Text("仅在所有已绑定电池在线且真实放电骑行时学习能耗，坐汽车或地铁不会污染续航校准。")
+                }
+
+                if !rideTelemetry.efficiencyProfile.recentTrips.isEmpty {
+                    Section("近期骑行记录（最近 \(rideTelemetry.efficiencyProfile.recentTrips.count) 次）") {
+                        ForEach(rideTelemetry.efficiencyProfile.recentTrips.prefix(8)) { trip in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(trip.startedAt.formatted(.dateTime.month().day().hour().minute()))
+                                        .font(.caption.weight(.semibold))
+                                    Spacer()
+                                    Text(String(format: "%.2f km · %@", trip.distanceKm, RideTripRecord.formatDuration(max(trip.movingSeconds, trip.totalSeconds))))
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                HStack {
+                                    Text(String(format: "耗电 %.1fWh (%.2fAh / %.1f%%)", trip.netConsumedWh, trip.consumedAh, trip.socUsed))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    if let rate = trip.whPerKm {
+                                        Text(String(format: "%.1f Wh/km", rate))
+                                            .font(.caption2.weight(.semibold).monospacedDigit())
+                                            .foregroundStyle(.green)
+                                    }
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
                     }
                 }
 
@@ -1000,9 +1254,9 @@ struct SettingsAndDebugSheet: View {
                             .foregroundStyle(.secondary)
                     }
                 } header: {
-                    Text("嘉佰达协议 Hex 通信日志")
+                    Text("嘉佰达协议与电量计日志")
                 } footer: {
-                    Text("包含多电池连接状态、自动重连记录、蓝牙 Service/Characteristic UUID 与原始数据帧。")
+                    Text("包含多电池无感重连状态、1Hz 采样率切换、GATT 缓存命中与小组件同步记录。")
                 }
             }
             .navigationTitle("设置与诊断")
@@ -1014,7 +1268,6 @@ struct SettingsAndDebugSheet: View {
             }
             .onAppear {
                 displayName = bleManager.settings.displayName
-                fullRangeText = String(format: "%.0f", bleManager.settings.fullRangeKm)
             }
             .alert("重命名电池", isPresented: Binding(
                 get: { editingAliasFor != nil },

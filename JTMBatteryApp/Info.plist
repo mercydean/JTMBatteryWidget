@@ -43,9 +43,14 @@
 	<string>用于通过蓝牙连接您的国轩JTM黄金锂电（嘉佰达BMS）并读取电池电量、电压与温度，同步至桌面与锁屏小组件。</string>
 	<key>NSBluetoothPeripheralUsageDescription</key>
 	<string>用于连接锂电池蓝牙保护板并同步实时电量到屏幕小组件。</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>用于骑行时记录实时车速与行驶里程，结合蓝牙耗电积分自动计算各速度段能耗与精准剩余续航（无需手动输入续航）。</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>用于在锁屏骑行期间持续统计里程、各速度区间耗时与真实每公里耗电（Wh/km），自动校准剩余续航；停车后自动休眠 GPS 省电。</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>bluetooth-central</string>
+		<string>location</string>
 		<string>fetch</string>
 	</array>
 	<key>UILaunchScreen</key>
