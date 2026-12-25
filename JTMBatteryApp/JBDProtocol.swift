@@ -1,14 +1,24 @@
 import Foundation
 
-/// 嘉佰达 (JBD / 小象电动 Xiaoxiang) BMS 蓝牙二进制协议解析器
+/// 多品牌锂电池保护板协议解析引擎（原生支持嘉佰达 JBD、达锂 Daly、极空 JK-BMS 及 Nordic UART 透传）
 enum JBDProtocol {
     // 标准嘉佰达 BLE GATT UUID
     static let primaryServiceUUID = "FF00"
     static let notifyCharacteristicUUID = "FF01"
     static let writeCharacteristicUUID = "FF02"
 
-    // 常见 OEM 变体备选 Service UUID
-    static let fallbackServiceUUIDs = ["FF00", "FFE0", "FFF0"]
+    // Nordic UART Service (NUS) — 广泛用于新款 YD / 达锂 / 极空 / 定制锂电蓝牙模块
+    static let nordicUARTServiceUUID = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
+    static let nordicUARTWriteUUID = "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"
+    static let nordicUARTNotifyUUID = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"
+
+    // 全部主流 BMS 蓝牙透传服务 UUID（按优先级排序）
+    static let fallbackServiceUUIDs = [
+        "FF00",
+        "6E400001-B5A3-F393-E0A9-E50E24DCCA9E",
+        "FFE0",
+        "FFF0"
+    ]
 
     enum Command: UInt8 {
         case basicInfo = 0x03
@@ -16,7 +26,7 @@ enum JBDProtocol {
         case hardwareVersion = 0x05
     }
 
-    /// 构造标准读取请求帧：DD A5 <cmd> 00 <cs_hi> <cs_lo> 77
+    /// 构造嘉佰达标准读取请求帧：DD A5 <cmd> 00 <cs_hi> <cs_lo> 77
     static func buildReadCommand(_ command: Command) -> Data {
         let cmdByte = command.rawValue
         let lengthByte: UInt8 = 0x00
@@ -35,7 +45,7 @@ enum JBDProtocol {
         return UInt16((0x10000 - (sum & 0xFFFF)) & 0xFFFF)
     }
 
-    /// 0x03 基本信息解析结果
+    /// 统一解析后的电池基础遥测结构（供 JBD / Daly / JK 共用）
     struct BasicInfo {
         let voltage: Double
         let current: Double
@@ -58,9 +68,8 @@ enum JBDProtocol {
         let rawData: Data
     }
 
-    /// 解析 0x03 基本信息帧负载
+    /// 解析嘉佰达 0x03 基本信息帧负载
     static func parseBasicInfo(payload: Data) -> BasicInfo? {
-        // 标准负载至少 23 字节（不含温度探头）
         guard payload.count >= 23 else { return nil }
 
         let rawVoltage = readUInt16(payload, at: 0)
@@ -68,8 +77,6 @@ enum JBDProtocol {
         let rawRemCap = readUInt16(payload, at: 4)
         let rawNomCap = readUInt16(payload, at: 6)
         let cycles = Int(readUInt16(payload, at: 8))
-        // bytes 10..11: production date
-        // bytes 12..15: balance status low/high
         let protectionMask = readUInt16(payload, at: 16)
         let base = payload.startIndex
         let swVersion = payload[base + 18]
@@ -105,7 +112,7 @@ enum JBDProtocol {
         )
     }
 
-    /// 解析 0x04 单体电芯电压帧负载（单位：mV -> V）
+    /// 解析嘉佰达 0x04 单体电芯电压帧负载（单位：mV -> V）
     static func parseCellVoltages(payload: Data) -> [Double] {
         let count = payload.count / 2
         var voltages: [Double] = []
@@ -121,14 +128,28 @@ enum JBDProtocol {
         data.map { String(format: "%02X", $0) }.joined(separator: " ")
     }
 
-    private static func readUInt16(_ data: Data, at offset: Int) -> UInt16 {
+    static func readUInt16(_ data: Data, at offset: Int) -> UInt16 {
         let hi = UInt16(data[data.startIndex + offset])
         let lo = UInt16(data[data.startIndex + offset + 1])
         return (hi << 8) | lo
     }
+
+    static func readUInt16LE(_ data: Data, at offset: Int) -> UInt16 {
+        let lo = UInt16(data[data.startIndex + offset])
+        let hi = UInt16(data[data.startIndex + offset + 1])
+        return (hi << 8) | lo
+    }
+
+    static func readUInt32LE(_ data: Data, at offset: Int) -> UInt32 {
+        let b0 = UInt32(data[data.startIndex + offset])
+        let b1 = UInt32(data[data.startIndex + offset + 1])
+        let b2 = UInt32(data[data.startIndex + offset + 2])
+        let b3 = UInt32(data[data.startIndex + offset + 3])
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    }
 }
 
-/// 蓝牙分包重组器（BLE 默认 MTU 为 20 字节，JBD 响应通常分 2~3 包到达）
+/// 嘉佰达蓝牙分包重组器（自动静默过滤半双工单线 UART 的 TX 回显帧 DD A5 ... 77）
 final class JBDFrameAssembler {
     private var buffer = Data()
 
@@ -136,12 +157,12 @@ final class JBDFrameAssembler {
         buffer.removeAll(keepingCapacity: true)
     }
 
-    func append(_ chunk: Data) -> [JBDProtocol.Frame] {
+    func append(_ chunk: Data) -> (frames: [JBDProtocol.Frame], droppedEchoes: Int) {
         buffer.append(chunk)
         var frames: [JBDProtocol.Frame] = []
+        var droppedEchoes = 0
 
         while !buffer.isEmpty {
-            // 寻找起始字节 0xDD
             guard let startIndex = buffer.firstIndex(of: 0xDD) else {
                 buffer.removeAll(keepingCapacity: true)
                 break
@@ -151,22 +172,19 @@ final class JBDFrameAssembler {
                 buffer.removeSubrange(buffer.startIndex..<startIndex)
             }
 
-            // 至少需要 4 字节头部：DD <cmd> <status> <len>
             guard buffer.count >= 4 else { break }
 
-            let cmd = buffer[buffer.startIndex + 1]
-            let status = buffer[buffer.startIndex + 2]
+            let byte1 = buffer[buffer.startIndex + 1]
+            let byte2 = buffer[buffer.startIndex + 2]
             let payloadLength = Int(buffer[buffer.startIndex + 3])
 
-            // 保护上限，防止误识别随机字节为帧头
             if payloadLength > 140 {
                 buffer.removeFirst()
                 continue
             }
 
-            let totalLength = 4 + payloadLength + 3 // header(4) + payload + checksum(2) + end(1)
+            let totalLength = 4 + payloadLength + 3
             guard buffer.count >= totalLength else {
-                // 等待后续分包
                 break
             }
 
@@ -179,27 +197,208 @@ final class JBDFrameAssembler {
             let actualCS = JBDProtocol.computeChecksum(bytes: checksumSlice)
 
             if endByte == 0x77 && expectedCS == actualCS {
+                buffer.removeSubrange(buffer.startIndex..<frameEndIndex)
+                // 过滤半双工单线/NUS 串口的主机 TX 请求回显（0xA5 读请求 / 0x5A 写请求），不误报 BMS 错误码！
+                if byte1 == 0xA5 || byte1 == 0x5A {
+                    droppedEchoes += 1
+                    continue
+                }
                 let payload = Data(candidate[4..<(4 + payloadLength)])
                 frames.append(
                     JBDProtocol.Frame(
-                        command: cmd,
-                        status: status,
+                        command: byte1,
+                        status: byte2,
                         payload: payload,
                         rawData: candidate
                     )
                 )
-                buffer.removeSubrange(buffer.startIndex..<frameEndIndex)
             } else {
-                // 校验失败，丢弃当前 0xDD 重新同步
                 buffer.removeFirst()
             }
         }
 
-        // 防止缓冲区无限增长
         if buffer.count > 512 {
             buffer.removeAll(keepingCapacity: true)
         }
 
+        return (frames, droppedEchoes)
+    }
+}
+
+// MARK: - 达锂 Daly BMS 协议解析器 (0xA5 40/80/01 ...)
+
+enum DalyProtocol {
+    enum Command: UInt8 {
+        case socVoltageCurrent = 0x90
+        case minMaxTemp = 0x92
+        case mosAndCapacity = 0x93
+        case statusInfo = 0x94
+        case cellVoltages = 0x95
+    }
+
+    static func buildReadCommand(_ cmd: Command, hostAddress: UInt8 = 0x40) -> Data {
+        var bytes: [UInt8] = [0xA5, hostAddress, cmd.rawValue, 0x08, 0, 0, 0, 0, 0, 0, 0, 0]
+        let sum = bytes.reduce(0) { ($0 + Int($1)) & 0xFF }
+        bytes.append(UInt8(sum))
+        return Data(bytes)
+    }
+
+    struct Frame {
+        let command: UInt8
+        let payload: Data // 8 bytes
+        let rawData: Data
+    }
+}
+
+final class DalyFrameAssembler {
+    private var buffer = Data()
+
+    func reset() {
+        buffer.removeAll(keepingCapacity: true)
+    }
+
+    func append(_ chunk: Data) -> [DalyProtocol.Frame] {
+        buffer.append(chunk)
+        var frames: [DalyProtocol.Frame] = []
+
+        while buffer.count >= 13 {
+            guard let start = buffer.firstIndex(of: 0xA5) else {
+                buffer.removeAll(keepingCapacity: true)
+                break
+            }
+            if start > buffer.startIndex {
+                buffer.removeSubrange(buffer.startIndex..<start)
+            }
+            guard buffer.count >= 13 else { break }
+
+            let addr = buffer[buffer.startIndex + 1]
+            let cmd = buffer[buffer.startIndex + 2]
+            let len = buffer[buffer.startIndex + 3]
+
+            // 响应地址为 0x01（过滤主机发出的 0x40 / 0x80 回显）
+            if len == 0x08 {
+                let candidate = Data(buffer[buffer.startIndex..<(buffer.startIndex + 13)])
+                let expectedSum = UInt8(candidate.prefix(12).reduce(0) { ($0 + Int($1)) & 0xFF })
+                if expectedSum == candidate[12] {
+                    buffer.removeSubrange(buffer.startIndex..<(buffer.startIndex + 13))
+                    if addr == 0x01 {
+                        frames.append(DalyProtocol.Frame(command: cmd, payload: Data(candidate[4..<12]), rawData: candidate))
+                    }
+                    continue
+                }
+            }
+            buffer.removeFirst()
+        }
+
+        if buffer.count > 256 {
+            buffer.removeAll(keepingCapacity: true)
+        }
         return frames
+    }
+}
+
+// MARK: - 极空 JK-BMS BLE02 协议解析器 (AA 55 90 EB ...)
+
+enum JKProtocol {
+    /// 读取电芯与实时遥测帧命令 (0x96)
+    static func buildCellInfoCommand() -> Data {
+        var bytes: [UInt8] = [
+            0xAA, 0x55, 0x90, 0xEB, 0x96, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+        ]
+        let crc = UInt8(bytes.reduce(0) { ($0 + Int($1)) & 0xFF })
+        bytes.append(crc)
+        return Data(bytes)
+    }
+
+    struct ParsedCellInfo {
+        let basicInfo: JBDProtocol.BasicInfo
+        let cellVoltages: [Double]
+    }
+}
+
+final class JKFrameAssembler {
+    private var buffer = Data()
+
+    func reset() {
+        buffer.removeAll(keepingCapacity: true)
+    }
+
+    func append(_ chunk: Data) -> [JKProtocol.ParsedCellInfo] {
+        buffer.append(chunk)
+        var results: [JKProtocol.ParsedCellInfo] = []
+        let header = Data([0x55, 0xAA, 0xEB, 0x90])
+
+        while buffer.count >= 300 {
+            guard let range = buffer.range(of: header) else {
+                if buffer.count > 600 { buffer.removeAll(keepingCapacity: true) }
+                break
+            }
+            if range.lowerBound > buffer.startIndex {
+                buffer.removeSubrange(buffer.startIndex..<range.lowerBound)
+            }
+            guard buffer.count >= 300 else { break }
+
+            let frame = Data(buffer[buffer.startIndex..<(buffer.startIndex + 300)])
+            let frameType = frame[4]
+            let crc = UInt8(frame.prefix(299).reduce(0) { ($0 + Int($1)) & 0xFF })
+            if crc == frame[299] {
+                buffer.removeSubrange(buffer.startIndex..<(buffer.startIndex + 300))
+                if frameType == 0x02, let parsed = parseCellInfoFrame(frame) {
+                    results.append(parsed)
+                }
+            } else {
+                buffer.removeFirst()
+            }
+        }
+        return results
+    }
+
+    private func parseCellInfoFrame(_ frame: Data) -> JKProtocol.ParsedCellInfo? {
+        guard frame.count >= 220 else { return nil }
+
+        // 单体电压从 offset 6 开始，最多 32 串，每串 2 字节小端 mV
+        var cells: [Double] = []
+        for idx in 0..<32 {
+            let mv = JBDProtocol.readUInt16LE(frame, at: 6 + idx * 2)
+            if mv > 500 && mv < 5000 {
+                cells.append(Double(mv) / 1000.0)
+            }
+        }
+
+        // JK BLE02 标准布局（兼容主流硬件版本）
+        let rawVoltage = JBDProtocol.readUInt32LE(frame, at: 150)
+        let rawCurrent = Int32(bitPattern: JBDProtocol.readUInt32LE(frame, at: 158))
+        let voltage = Double(rawVoltage) / 1000.0
+        let current = Double(rawCurrent) / 1000.0
+
+        let t1 = Double(Int16(bitPattern: JBDProtocol.readUInt16LE(frame, at: 162))) / 10.0
+        let t2 = Double(Int16(bitPattern: JBDProtocol.readUInt16LE(frame, at: 164))) / 10.0
+        let temps = [t1, t2].filter { $0 > -50 && $0 < 130 }
+
+        let soc = min(100, max(0, Int(frame[173])))
+        let remAh = Double(JBDProtocol.readUInt32LE(frame, at: 174)) / 1000.0
+        let nomAh = Double(JBDProtocol.readUInt32LE(frame, at: 178)) / 1000.0
+        let cycles = Int(JBDProtocol.readUInt32LE(frame, at: 182))
+        let chargeMos = frame[198] != 0
+        let dischargeMos = frame[199] != 0
+
+        guard voltage > 10.0 && voltage < 200.0 else { return nil }
+
+        let basic = JBDProtocol.BasicInfo(
+            voltage: (voltage * 100).rounded() / 100.0,
+            current: (current * 100).rounded() / 100.0,
+            remainingAh: (remAh * 100).rounded() / 100.0,
+            nominalAh: nomAh > 0 ? (nomAh * 100).rounded() / 100.0 : 20.0,
+            cycleCount: cycles,
+            protectionMask: 0,
+            softwareVersion: 0,
+            soc: soc,
+            chargeMosOn: chargeMos,
+            dischargeMosOn: dischargeMos,
+            cellCount: cells.count,
+            temperatures: temps
+        )
+        return JKProtocol.ParsedCellInfo(basicInfo: basic, cellVoltages: cells)
     }
 }

@@ -8,16 +8,16 @@ on:
       runner:
         description: 'macOS runner pool'
         required: false
-        default: 'macos-15-intel'
+        default: 'macos-latest'
         type: choice
         options:
-          - macos-15-intel
           - macos-latest
           - macos-26
+          - macos-15-intel
 
 jobs:
   build-ipa:
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -75,11 +75,13 @@ jobs:
           APPEX_ENT=$(codesign -d --entitlements - --xml "$APPEX_PATH" 2>/dev/null)
           echo "$APPEX_ENT"
           echo "$APPEX_ENT" | grep -q "com.apple.security.application-groups"
+          echo "$APPEX_ENT" | grep -q "keychain-access-groups"
 
           echo "=== Embedded entitlements: Main App ==="
           APP_ENT=$(codesign -d --entitlements - --xml "$APP_PATH" 2>/dev/null)
           echo "$APP_ENT"
           echo "$APP_ENT" | grep -q "com.apple.security.application-groups"
+          echo "$APP_ENT" | grep -q "keychain-access-groups"
 
           rm -rf Payload JTMBattery-unsigned.ipa
           mkdir -p Payload

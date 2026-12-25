@@ -41,7 +41,7 @@ struct BatteriesTabView: View {
                 } header: {
                     Text("已绑定电池（\(bleManager.settings.boundDevices.count)）")
                 } footer: {
-                    Text("支持同时绑定两块或多块嘉佰达 / YD 保护板（如 YD580608A8、YD57291C53），系统后台自动保持连接并合并计算总电量。")
+                    Text("支持同时绑定多块蓝牙保护板（自动识别嘉佰达 JBD / 达锂 Daly / 极空 JK / Nordic UART），后台无感保持连接并合并总电量。")
                 }
 
                 // 2. 演示电池（当处于演示预览模式且尚未绑定真机时可点入查看 24 串电芯图）
@@ -146,6 +146,14 @@ struct BatteriesTabView: View {
                     Circle()
                         .fill(liveState == .connected ? Color.green : (liveState == .disconnected ? Color(.systemGray3) : Color.orange))
                         .frame(width: 7, height: 7)
+                    if let proto = bound.preferredProtocol {
+                        Text(proto.displayName)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Color(.tertiarySystemFill), in: Capsule())
+                    }
                 }
 
                 if let snap = pack?.snapshot {
@@ -475,9 +483,9 @@ struct BLEScannerSheet: View {
                 }
 
                 Section {
-                    Toggle("仅显示疑似嘉佰达 / YD / JTM 电池", isOn: $onlyLikelyBMS)
+                    Toggle("仅显示疑似蓝牙保护板设备", isOn: $onlyLikelyBMS)
                 } footer: {
-                    Text("可连续点选添加多块电池（例如 YD580608A8 和 YD57291C53），添加后点左上角「完成」。")
+                    Text("兼容嘉佰达 / 达锂 / 极空 / YD 等多品牌电池，可连续点选添加多块，添加后点左上角「完成」。")
                 }
 
                 Section("周边蓝牙设备（\(filteredDevices.count)）") {
@@ -562,8 +570,8 @@ struct AppDisplayNameSettingsView: View {
 
     var body: some View {
         Form {
-            Section("显示名称（用于主界面与小组件标题）") {
-                TextField("例如：JTM黄金锂电", text: $displayName)
+            Section("显示名称（用于主界面、小组件与灵动岛标题）") {
+                TextField("例如：我的电池组", text: $displayName)
                 Button("保存并刷新小组件") {
                     bleManager.updateSettings(displayName: displayName)
                 }

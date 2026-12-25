@@ -60,31 +60,54 @@ enum BLEConnectionState: Equatable {
 }
 
 /// 单块电池独立的蓝牙会话上下文：
-/// - 独立半双工串行指令队列（杜绝嘉佰达串口发包重叠与丢帧）
-/// - 独立分包重组器、超时自动重试与链路自愈看门狗
-/// - 独立无感断链宽限期（瞬断 5 秒内自动秒连，UI 零抖动）
+/// - GATT 发现防重入锁 + 单次通知订阅锁 + 同 Service 读写特征配对
+/// - 支持嘉佰达 JBD / 达锂 Daly / 极空 JK 多协议自动探测与半双工回显过滤
+/// - 独立半双工串行指令队列、超时补包与 5 秒无感断链防抖
 private final class BatterySession {
     let id: UUID
     var displayName: String
     var peripheral: CBPeripheral?
+    var activeServiceUUID: String?
     var notifyCharacteristic: CBCharacteristic?
     var writeCharacteristic: CBCharacteristic?
-    let frameAssembler = JBDFrameAssembler()
+
+    let jbdAssembler = JBDFrameAssembler()
+    let dalyAssembler = DalyFrameAssembler()
+    let jkAssembler = JKFrameAssembler()
+
+    var activeProtocol: BMSProtocolType = .jbd
+    var protocolLocked: Bool = false
+    var probeStep: Int = 0
+    var preferWriteWithResponse: Bool = false
+    var unparsedRxTraceCount: Int = 0
+
+    // Daly 多帧临时缓存
+    var dalyVoltage: Double = 0
+    var dalyCurrent: Double = 0
+    var dalySOC: Int = 0
+    var dalyTemps: [Double] = []
+    var dalyChargeMos: Bool = true
+    var dalyDischargeMos: Bool = true
+    var dalyRemAh: Double = 0
+    var dalyCellCount: Int = 0
+    var dalyCycleCount: Int = 0
 
     var lastBasicInfo: JBDProtocol.BasicInfo?
     var lastCellVoltages: [Double] = []
 
-    /// 底层真实连接态
     var rawState: PackConnectionState = .disconnected
-    /// 面向 UI 的防抖无感连接态（瞬断宽限期内保持 .connected）
     var displayState: PackConnectionState = .disconnected
 
+    var connectInitiatedAt: Date?
     var lastConnectedAt: Date?
     var lastRxAt: Date?
     var lastRSSIReadAt: Date = .distantPast
     var pollStep: Int = 0
     var reconnectAttempt: Int = 0
     var recentDisconnects: [Date] = []
+
+    var isDiscoveringGATT: Bool = false
+    var notifySubscriptionRequested: Bool = false
     var fallbackFullServiceScanTried: Bool = false
     var fallbackFullCharScanTried: Bool = false
     var startupSyncScheduled: Bool = false
@@ -96,16 +119,19 @@ private final class BatterySession {
     var inFlightRetries: Int = 0
     var consecutiveTimeouts: Int = 0
 
-    // 定时器与任务句柄
     var commandTimeoutWork: DispatchWorkItem?
     var interCommandDelayWork: DispatchWorkItem?
     var startupFallbackWork: DispatchWorkItem?
     var pendingReconnectWork: DispatchWorkItem?
     var gracePeriodWork: DispatchWorkItem?
 
-    init(id: UUID, displayName: String) {
+    init(id: UUID, displayName: String, preferredProtocol: BMSProtocolType?) {
         self.id = id
         self.displayName = displayName
+        if let preferredProtocol {
+            self.activeProtocol = preferredProtocol
+            self.protocolLocked = true
+        }
     }
 
     func resetTransferState() {
@@ -119,35 +145,37 @@ private final class BatterySession {
         inFlightSentAt = nil
         inFlightRetries = 0
         commandQueue.removeAll()
-        frameAssembler.reset()
+        jbdAssembler.reset()
+        dalyAssembler.reset()
+        jkAssembler.reset()
         startupSyncScheduled = false
     }
 
     func resetLinkState() {
         resetTransferState()
+        activeServiceUUID = nil
         notifyCharacteristic = nil
         writeCharacteristic = nil
+        isDiscoveringGATT = false
+        notifySubscriptionRequested = false
         fallbackFullServiceScanTried = false
         fallbackFullCharScanTried = false
         consecutiveTimeouts = 0
+        unparsedRxTraceCount = 0
+        if !protocolLocked {
+            probeStep = 0
+            preferWriteWithResponse = false
+        }
     }
 }
 
-/// CoreBluetooth 无感多电池并发中心管理器：
-/// 1. iOS 17+ `CBConnectPeripheralOptionEnableAutoReconnect` 内核级自动重连 + 断链同步零延迟重挂
-/// 2. GATT 服务/特征缓存复用 + 定向服务发现（毫秒级重连出数）
-/// 3. 严格半双工串行指令队列 + 单包超时自动重试（消除 BMS 串口冲突）
-/// 4. 5 秒无感防抖缓冲层（瞬断重连期间 UI 丝滑无感知）
-/// 5. 后台状态恢复 + `beginBackgroundTask` 保护同步窗口 + `BGAppRefreshTask` 周期保活
+/// CoreBluetooth 多品牌锂电池无感并发中心管理器
 final class BLEBatteryManager: NSObject, ObservableObject {
     static let backgroundRefreshTaskID = "com.jtmbattery.app.refresh"
 
-    /// 瞬断无感缓冲期：5 秒内连回则 UI 保持“稳定在线”，不闪断、不灰显
     private let seamlessGracePeriod: TimeInterval = 5.0
-    /// 单条 JBD 读写指令超时（秒）
     private let commandTimeoutSeconds: TimeInterval = 2.2
-    /// 帧间串口周转保护间隔（秒），防止廉价蓝牙串口芯片丢包
-    private let interCommandGapSeconds: TimeInterval = 0.12
+    private let interCommandGapSeconds: TimeInterval = 0.14
 
     @Published var connectionState: BLEConnectionState = .disconnected
     @Published var discoveredDevices: [DiscoveredBMSDevice] = []
@@ -158,18 +186,12 @@ final class BLEBatteryManager: NSObject, ObservableObject {
     @Published var debugLogs: [String] = []
     @Published var lastErrorMessage: String?
 
-    /// 高精度软件电量计（梯形积分 + 硬件库仑计融合）
     let fuelGauge = SoftwareFuelGauge()
-    /// GPS 骑行记录、速度段能耗分析与自学习续航引擎
     let rideTelemetry = RideTelemetryManager()
-    /// 灵动岛与锁屏实时活动管理器
     let liveActivity = LiveActivityManager()
-    /// 15% 低电量紧急报警通知管理器
     let alertManager = BatteryAlertManager()
-    /// 调试选项与毫秒级 Trace 存储
     let traceStore = DiagnosticTraceStore.shared
 
-    /// 兼容视图读取合并后的总快照
     var snapshot: BatterySnapshot? {
         multiState?.mergedSnapshot
     }
@@ -204,12 +226,15 @@ final class BLEBatteryManager: NSObject, ObservableObject {
 
         for device in settings.boundDevices {
             if let uuid = UUID(uuidString: device.id) {
-                sessions[uuid] = BatterySession(id: uuid, displayName: device.displayLabel)
+                sessions[uuid] = BatterySession(
+                    id: uuid,
+                    displayName: device.displayLabel,
+                    preferredProtocol: device.preferredProtocol
+                )
                 packConnectionStates[device.id] = .reconnecting
             }
         }
 
-        // 注册蓝牙状态恢复标识，配合 UIBackgroundModes=bluetooth-central 实现后台持续守护
         self.centralManager = CBCentralManager(
             delegate: self,
             queue: .main,
@@ -220,7 +245,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         )
 
         let store = SharedBatteryStore.shared
-        log("无感蓝牙引擎初始化 | 已绑定 \(settings.boundDevices.count) 块电池 | 共享通道: \(store.sharedChannelSummary)")
+        log("多协议无感蓝牙引擎初始化 | 已绑定 \(settings.boundDevices.count) 块电池 | 共享通道: \(store.sharedChannelSummary)")
         rideTelemetry.onTelemetryUpdated = { [weak self] in
             self?.refreshFuelGaugeProjectionFromTelemetry()
         }
@@ -247,7 +272,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         packRSSIs[deviceID]
     }
 
-    // MARK: - Public Actions (Scanning & Multi-Battery Binding)
+    // MARK: - Public Actions
 
     func startScanning() {
         guard centralManager.state == .poweredOn else {
@@ -276,7 +301,6 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         refreshAggregateConnectionState()
     }
 
-    /// 绑定并连接新电池（保留其他电池在线，支持双电池/多电池并发无感连接）
     func bindAndConnect(device: DiscoveredBMSDevice) {
         let key = device.id.uuidString
         manualDisconnectIDs.remove(device.id)
@@ -287,6 +311,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
                 name: device.name,
                 alias: nil,
                 preferredServiceUUID: nil,
+                preferredProtocol: nil,
                 addedAt: Date()
             )
             settings.boundDevices.append(newBound)
@@ -371,10 +396,6 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         log("已将电池重命名为: \(newLabel)")
     }
 
-    /// 极速自动连接全部已绑定电池：
-    /// 1) 优先认领系统已连接外设；
-    /// 2) 批量 retrievePeripherals 并发发起系统级 AutoReconnect 连接；
-    /// 3) 前台若 2.5 秒内仍有电池未连上，静默辅助扫描补连，连齐即停。
     func connectAllBoundDevices(reason: String = "自动连接") {
         guard centralManager.state == .poweredOn else {
             shouldAutoConnectWhenPoweredOn = true
@@ -411,7 +432,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
                 markSessionConnected(session)
                 if session.writeCharacteristic != nil && session.notifyCharacteristic != nil {
                     enqueueCommand(.basicInfo, for: session, urgent: true)
-                } else {
+                } else if !session.isDiscoveringGATT {
                     attachCachedCharacteristicsOrDiscover(for: p, session: session)
                 }
                 continue
@@ -438,6 +459,10 @@ final class BLEBatteryManager: NSObject, ObservableObject {
     func reconnectDevice(idString: String) {
         guard let uuid = UUID(uuidString: idString) else { return }
         manualDisconnectIDs.remove(uuid)
+        if let session = sessions[uuid], let p = session.peripheral, p.state == .connecting {
+            // 强制取消卡住的旧 pending connect，重新扫描/连接
+            centralManager.cancelPeripheralConnection(p)
+        }
         if !connectBoundDevice(id: uuid, reason: "手动重连") && isInForeground {
             startAutoDiscoveryScanIfNeeded(reason: "手动重连扫描", force: true)
         } else if isInForeground {
@@ -503,14 +528,13 @@ final class BLEBatteryManager: NSObject, ObservableObject {
 
     func updateSettings(displayName: String) {
         settings.displayName = displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? "JTM黄金锂电"
+            ? "我的电池组"
             : displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         SharedBatteryStore.shared.saveSettings(settings)
         forceReloadWidgets(reason: "更新设置")
         log("已保存设置并通知小组件刷新")
     }
 
-    /// 调试动作：手动开启或关闭灵动岛实时活动
     func startLiveActivityManually() {
         let anyOnline = settings.boundDevices.contains { packConnectionStates[$0.id] == .connected }
         liveActivity.sync(
@@ -527,21 +551,27 @@ final class BLEBatteryManager: NSObject, ObservableObject {
     }
 
     func forceReconnectAllForDebug() {
-        traceStore.record(.ble, level: .warn, "调试触发：强制重置全部已绑定电池连接")
+        traceStore.record(.ble, level: .warn, "调试触发：强制重置全部已绑定电池连接与协议探测")
         for bound in settings.boundDevices {
             guard let uuid = UUID(uuidString: bound.id) else { continue }
-            if let p = sessions[uuid]?.peripheral, p.state == .connected {
-                centralManager.cancelPeripheralConnection(p)
+            if let session = sessions[uuid] {
+                session.protocolLocked = false
+                session.probeStep = 0
+                if let p = session.peripheral, p.state != .disconnected {
+                    centralManager.cancelPeripheralConnection(p)
+                }
             }
         }
-        connectAllBoundDevices(reason: "调试强制重连")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            self?.connectAllBoundDevices(reason: "调试强制重连")
+        }
     }
 
     func applyDemoSnapshot(soc: Int = 86, charging: Bool = false) {
         let single = BatterySnapshot.demoSample(soc: soc, charging: charging)
         let record = BatteryPackRecord(
             id: "demo-pack-1",
-            displayName: "JTM-72V20Ah (演示)",
+            displayName: "锂电池 #1 (演示)",
             snapshot: single,
             isConnected: true
         )
@@ -627,17 +657,15 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             CBConnectPeripheralOptionNotifyOnDisconnectionKey: false
         ]
         if #available(iOS 17.0, *) {
-            // iOS 17+ 系统内核态自动重连：即使 App 被挂起，靠近电池时 bluetoothd 也会第一时间自动拉起链路
             options[CBConnectPeripheralOptionEnableAutoReconnect] = true
         }
         return options
     }
 
-    /// 后台蓝牙唤醒时向系统申请短暂执行窗口，确保两块电池都完成读数与小组件写入再休眠
     private func extendBackgroundExecution(reason: String, duration: TimeInterval = 18.0) {
         guard !isInForeground else { return }
         if backgroundTaskID == .invalid {
-            backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "JTMBatteryBLESync") { [weak self] in
+            backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "BatteryBLESync") { [weak self] in
                 self?.endBackgroundExecutionIfNeeded()
             }
             log("后台唤醒保活窗口已开启（\(reason)）")
@@ -659,7 +687,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Seamless State Management (Zero-Flicker Grace Period)
+    // MARK: - Seamless State Management
 
     private func markSessionConnected(_ session: BatterySession) {
         session.gracePeriodWork?.cancel()
@@ -675,7 +703,6 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         refreshAggregateConnectionState()
     }
 
-    /// 瞬断无感缓冲：底层立即重连，UI 在 5 秒内保持已连接显示，绝大多数微断重连完全无感知
     private func enterSeamlessReconnectGrace(for session: BatterySession, targetDisplayState: PackConnectionState) {
         session.rawState = targetDisplayState
 
@@ -705,7 +732,11 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             existing.displayName = displayName
             return existing
         }
-        let created = BatterySession(id: id, displayName: displayName)
+        let created = BatterySession(
+            id: id,
+            displayName: displayName,
+            preferredProtocol: boundDevice(for: id)?.preferredProtocol
+        )
         sessions[id] = created
         return created
     }
@@ -713,7 +744,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
     @discardableResult
     private func connectBoundDevice(id: UUID, reason: String) -> Bool {
         guard centralManager.state == .poweredOn else { return false }
-        let label = boundDevice(for: id)?.displayLabel ?? "JTM电池"
+        let label = boundDevice(for: id)?.displayLabel ?? "锂电池"
         let session = ensureSession(for: id, displayName: label)
 
         let peripheral: CBPeripheral? =
@@ -738,17 +769,23 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         session.peripheral = peripheral
         peripheral.delegate = self
 
+        // 防止对已经连接且正在发现 GATT 或已就绪的外设重复调用 handleConnectedPeripheral！
         if peripheral.state == .connected {
-            handleConnectedPeripheral(peripheral, session: session)
+            markSessionConnected(session)
+            if session.writeCharacteristic != nil && session.notifyCharacteristic != nil {
+                enqueueCommand(.basicInfo, for: session, urgent: true)
+            } else if !session.isDiscoveringGATT {
+                attachCachedCharacteristicsOrDiscover(for: peripheral, session: session)
+            }
             return
         }
 
-        // 若已经处于 .connecting（系统 AutoReconnect 已挂起），无需重复打断
         if peripheral.state == .connecting {
             enterSeamlessReconnectGrace(for: session, targetDisplayState: .reconnecting)
             return
         }
 
+        session.connectInitiatedAt = Date()
         enterSeamlessReconnectGrace(for: session, targetDisplayState: isReconnect ? .reconnecting : .connecting)
         centralManager.connect(peripheral, options: autoReconnectConnectOptions())
         log("[\(session.displayName)] 已挂起\(isReconnect ? "无感自动重连" : "快速连接")")
@@ -774,7 +811,6 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         enterSeamlessReconnectGrace(for: session, targetDisplayState: .reconnecting)
 
         if delay <= 0.05 {
-            // 零延迟同步挂起：确保在后台断链回调返回前，系统内核就已接管重连！
             if centralManager.state == .poweredOn,
                let p = session.peripheral ?? peripheralsByID[session.id] ?? centralManager.retrievePeripherals(withIdentifiers: [session.id]).first {
                 initiateConnect(peripheral: p, session: session, isReconnect: true)
@@ -800,7 +836,6 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    /// 前台快速辅助扫描：若 2.5 秒内仍有已绑定电池未连上，立即静默补扫发现广播包并直连
     private func scheduleForegroundAssistScan() {
         guard isInForeground else { return }
         assistScanDelayWork?.cancel()
@@ -852,7 +887,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Fast GATT Caching & Targeted Discovery
+    // MARK: - Fast GATT Caching & Same-Service Targeted Discovery
 
     private func handleConnectedPeripheral(_ peripheral: CBPeripheral, session: BatterySession) {
         session.peripheral = peripheral
@@ -862,12 +897,10 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         session.resetLinkState()
         markSessionConnected(session)
 
-        // 首次连接电池时自动请求一次通知权限，保障 15% 低电紧急报警可用
         if alertManager.authorizationStatus == .notDetermined {
             alertManager.requestPermissionIfNeeded()
         }
 
-        // 如果所有已绑定电池都连上了，立刻停扫省电
         let allConnected = settings.boundDevices.allSatisfy { bound in
             guard let uuid = UUID(uuidString: bound.id) else { return true }
             return sessions[uuid]?.rawState == .connected
@@ -888,22 +921,22 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         attachCachedCharacteristicsOrDiscover(for: peripheral, session: session)
     }
 
-    /// 优先复用 iOS 已缓存的 GATT 服务与特征值；无缓存则定向发现目标服务（比全表扫描快 3~5 倍）
     private func attachCachedCharacteristicsOrDiscover(for peripheral: CBPeripheral, session: BatterySession) {
-        // 1. 快速路径：检查 peripheral.services 是否已经缓存了读写特征
+        guard !session.isDiscoveringGATT else { return }
+
+        // 1. 快速路径：优先从已有缓存服务中找同一服务下成对的读写特征
         if let cachedServices = peripheral.services, !cachedServices.isEmpty {
-            for svc in cachedServices {
-                guard let chars = svc.characteristics, !chars.isEmpty else { continue }
-                extractJBDCharacteristics(from: chars, into: session)
-                if session.notifyCharacteristic != nil && session.writeCharacteristic != nil {
-                    log("[\(session.displayName)] 命中 GATT 缓存（\(svc.uuid.uuidString)），毫秒级恢复通信")
-                    activateNotificationAndStartSync(peripheral: peripheral, session: session)
-                    return
-                }
+            if let matched = findBestCharacteristicPair(in: cachedServices) {
+                session.activeServiceUUID = matched.service.uuid.uuidString
+                session.notifyCharacteristic = matched.notify
+                session.writeCharacteristic = matched.write
+                log("[\(session.displayName)] 命中 GATT 缓存（\(matched.service.uuid.uuidString)），毫秒级恢复通信")
+                activateNotificationAndStartSync(peripheral: peripheral, session: session)
+                return
             }
         }
 
-        // 2. 定向服务发现：优先查上次记录的 Service UUID，否则查 [FF00, FFE0, FFF0]
+        // 2. 定向服务发现（覆盖 FF00 / Nordic UART 6E400001 / FFE0 / FFF0）
         var targetUUIDs: [CBUUID] = []
         if let savedService = boundDevice(for: session.id)?.preferredServiceUUID, !savedService.isEmpty {
             targetUUIDs.append(CBUUID(string: savedService))
@@ -915,26 +948,59 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             }
         }
 
+        session.isDiscoveringGATT = true
         session.fallbackFullServiceScanTried = false
-        log("[\(session.displayName)] 蓝牙已连接，定向发现嘉佰达服务...")
+        log("[\(session.displayName)] 蓝牙已连接，定向发现 BMS 服务...")
         peripheral.discoverServices(targetUUIDs)
     }
 
-    private func extractJBDCharacteristics(from chars: [CBCharacteristic], into session: BatterySession) {
-        for char in chars {
-            let uuid = char.uuid.uuidString.uppercased()
-            if uuid.contains(JBDProtocol.notifyCharacteristicUUID) {
-                session.notifyCharacteristic = char
-            } else if session.notifyCharacteristic == nil && (char.properties.contains(.notify) || char.properties.contains(.indicate)) {
-                session.notifyCharacteristic = char
-            }
-
-            if uuid.contains(JBDProtocol.writeCharacteristicUUID) {
-                session.writeCharacteristic = char
-            } else if session.writeCharacteristic == nil && (char.properties.contains(.writeWithoutResponse) || char.properties.contains(.write)) {
-                session.writeCharacteristic = char
+    private func findBestCharacteristicPair(in services: [CBService]) -> (service: CBService, notify: CBCharacteristic, write: CBCharacteristic)? {
+        let ordered = prioritizeServices(services)
+        for service in ordered {
+            guard let chars = service.characteristics, !chars.isEmpty else { continue }
+            if let pair = extractPairedCharacteristics(from: chars) {
+                return (service, pair.notify, pair.write)
             }
         }
+        return nil
+    }
+
+    private func prioritizeServices(_ services: [CBService]) -> [CBService] {
+        func score(_ svc: CBService) -> Int {
+            let u = svc.uuid.uuidString.uppercased()
+            if u.contains(JBDProtocol.primaryServiceUUID) { return 0 }
+            if u.contains("6E400001") { return 1 }
+            if u.contains("FFE0") { return 2 }
+            if u.contains("FFF0") { return 3 }
+            if ignoredStandardServiceUUIDs.contains(u) { return 99 }
+            return 10
+        }
+        return services.sorted { score($0) < score($1) }
+    }
+
+    private func extractPairedCharacteristics(from chars: [CBCharacteristic]) -> (notify: CBCharacteristic, write: CBCharacteristic)? {
+        var notifyChar: CBCharacteristic?
+        var writeChar: CBCharacteristic?
+
+        for char in chars {
+            let uuid = char.uuid.uuidString.uppercased()
+            if uuid.contains(JBDProtocol.notifyCharacteristicUUID) || uuid.contains("6E400003") {
+                notifyChar = char
+            } else if notifyChar == nil && (char.properties.contains(.notify) || char.properties.contains(.indicate)) {
+                notifyChar = char
+            }
+
+            if uuid.contains(JBDProtocol.writeCharacteristicUUID) || uuid.contains("6E400002") {
+                writeChar = char
+            } else if writeChar == nil && (char.properties.contains(.writeWithoutResponse) || char.properties.contains(.write)) {
+                writeChar = char
+            }
+        }
+
+        if let n = notifyChar, let w = writeChar {
+            return (n, w)
+        }
+        return nil
     }
 
     private func savePreferredServiceUUID(_ uuidString: String, for deviceID: UUID) {
@@ -946,12 +1012,22 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         }
     }
 
+    private func savePreferredProtocol(_ proto: BMSProtocolType, for deviceID: UUID) {
+        let idStr = deviceID.uuidString
+        guard let idx = settings.boundDevices.firstIndex(where: { $0.id == idStr }) else { return }
+        if settings.boundDevices[idx].preferredProtocol != proto {
+            settings.boundDevices[idx].preferredProtocol = proto
+            SharedBatteryStore.shared.saveSettings(settings)
+        }
+    }
+
     private func activateNotificationAndStartSync(peripheral: CBPeripheral, session: BatterySession) {
         guard let notifyChar = session.notifyCharacteristic,
               session.writeCharacteristic != nil else { return }
 
+        session.isDiscoveringGATT = false
+
         if notifyChar.isNotifying {
-            // 通知早已开启（例如后台状态恢复），立刻入队读取电量！
             if !session.startupSyncScheduled {
                 session.startupSyncScheduled = true
                 enqueueCommand(.basicInfo, for: session, urgent: true)
@@ -961,10 +1037,13 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             return
         }
 
-        peripheral.setNotifyValue(true, for: notifyChar)
-        log("[\(session.displayName)] 订阅通知特征: \(notifyChar.uuid.uuidString)")
+        // 单次订阅防重入：绝不在多服务回调时重复轰炸 setNotifyValue
+        if !session.notifySubscriptionRequested {
+            session.notifySubscriptionRequested = true
+            peripheral.setNotifyValue(true, for: notifyChar)
+            log("[\(session.displayName)] 订阅通知特征: \(notifyChar.uuid.uuidString) (协议:\(session.activeProtocol.displayName))")
+        }
 
-        // 兜底触发：正常会由 didUpdateNotificationStateFor 立刻取消并启动，防止个别模块不回调
         if !session.startupSyncScheduled {
             session.startupSyncScheduled = true
             session.startupFallbackWork?.cancel()
@@ -979,13 +1058,12 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Serialized Half-Duplex Command Queue (Zero UART Collisions)
+    // MARK: - Serialized Multi-Protocol Command Queue
 
     private func enqueueCommand(_ command: JBDProtocol.Command, for session: BatterySession, urgent: Bool) {
         guard session.peripheral?.state == .connected,
               session.writeCharacteristic != nil else { return }
 
-        // 去重：相同指令已在途或已在队列中，不重复堆积
         if session.inFlightCommand == command || session.commandQueue.contains(command) {
             return
         }
@@ -1015,14 +1093,41 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         transmit(command, peripheral: peripheral, writeChar: writeChar, session: session)
     }
 
+    private func buildPackets(for command: JBDProtocol.Command, protocolType: BMSProtocolType) -> [Data] {
+        switch protocolType {
+        case .jbd:
+            return [JBDProtocol.buildReadCommand(command)]
+        case .daly:
+            if command == .basicInfo {
+                return [DalyProtocol.buildReadCommand(.socVoltageCurrent)]
+            } else {
+                return [DalyProtocol.buildReadCommand(.mosAndCapacity)]
+            }
+        case .jk:
+            return [JKProtocol.buildCellInfoCommand()]
+        }
+    }
+
+    private func resolvedWriteType(for writeChar: CBCharacteristic, session: BatterySession) -> CBCharacteristicWriteType {
+        let supportsWithout = writeChar.properties.contains(.writeWithoutResponse)
+        let supportsWith = writeChar.properties.contains(.write)
+        if session.preferWriteWithResponse && supportsWith {
+            return .withResponse
+        }
+        if supportsWithout {
+            return .withoutResponse
+        }
+        return .withResponse
+    }
+
     private func transmit(_ command: JBDProtocol.Command, peripheral: CBPeripheral, writeChar: CBCharacteristic, session: BatterySession) {
-        let packet = JBDProtocol.buildReadCommand(command)
-        let writeType: CBCharacteristicWriteType = writeChar.properties.contains(.writeWithoutResponse)
-            ? .withoutResponse
-            : .withResponse
-        peripheral.writeValue(packet, for: writeChar, type: writeType)
-        if traceStore.logRawHexFrames {
-            traceStore.record(.proto, level: .debug, "[\(session.displayName)] TX 0x\(String(format: "%02X", command.rawValue)): \(JBDProtocol.hexString(from: packet))")
+        let packets = buildPackets(for: command, protocolType: session.activeProtocol)
+        let writeType = resolvedWriteType(for: writeChar, session: session)
+        for packet in packets {
+            peripheral.writeValue(packet, for: writeChar, type: writeType)
+            if traceStore.logRawHexFrames || !session.protocolLocked {
+                traceStore.record(.proto, level: .debug, "[\(session.displayName)] TX(\(session.activeProtocol.rawValue),\(writeType == .withResponse ? "WR" : "WNR")): \(JBDProtocol.hexString(from: packet))")
+            }
         }
 
         session.commandTimeoutWork?.cancel()
@@ -1038,11 +1143,47 @@ final class BLEBatteryManager: NSObject, ObservableObject {
               let peripheral = session.peripheral,
               peripheral.state == .connected else { return }
 
-        // 清理残帧，避免坏字节阻塞后续解析
-        session.frameAssembler.reset()
+        session.jbdAssembler.reset()
+        session.dalyAssembler.reset()
+        session.jkAssembler.reset()
         session.consecutiveTimeouts += 1
 
-        // 单包丢包：立即重试最多 1 次，实现无缝补包
+        // 若尚未锁定协议（例如接入了达锂 / 极空 / Nordic UART 特殊模块），自动轮询探测协议与写入模式！
+        if !session.protocolLocked, let writeChar = session.writeCharacteristic {
+            session.probeStep += 1
+            let supportsBothWriteModes = writeChar.properties.contains(.write) && writeChar.properties.contains(.writeWithoutResponse)
+
+            switch session.probeStep % 5 {
+            case 1 where supportsBothWriteModes:
+                session.activeProtocol = .jbd
+                session.preferWriteWithResponse = !session.preferWriteWithResponse
+                traceStore.record(.proto, level: .info, "[\(session.displayName)] 自动探测：切换 JBD 写入模式为 \(session.preferWriteWithResponse ? "withResponse" : "withoutResponse")")
+            case 2:
+                session.activeProtocol = .daly
+                session.preferWriteWithResponse = false
+                traceStore.record(.proto, level: .info, "[\(session.displayName)] 自动探测：尝试达锂 Daly BMS 协议 (0xA5 40 90)")
+            case 3:
+                session.activeProtocol = .jk
+                session.preferWriteWithResponse = false
+                traceStore.record(.proto, level: .info, "[\(session.displayName)] 自动探测：尝试极空 JK-BMS 协议 (AA 55 90 EB)")
+            case 4:
+                session.activeProtocol = .daly
+                session.preferWriteWithResponse = true
+                traceStore.record(.proto, level: .info, "[\(session.displayName)] 自动探测：尝试达锂 Daly (withResponse)")
+            default:
+                session.activeProtocol = .jbd
+                session.preferWriteWithResponse = false
+                traceStore.record(.proto, level: .info, "[\(session.displayName)] 自动探测：回到嘉佰达 JBD 协议")
+            }
+
+            session.inFlightCommand = nil
+            session.inFlightSentAt = nil
+            session.inFlightRetries = 0
+            enqueueCommand(.basicInfo, for: session, urgent: true)
+            return
+        }
+
+        // 已锁定协议的单包超时：补发 1 次
         if session.inFlightRetries < 1, let writeChar = session.writeCharacteristic {
             session.inFlightRetries += 1
             log("[\(session.displayName)] 0x\(String(format: "%02X", command.rawValue)) 响应超时，无缝补发...")
@@ -1050,13 +1191,10 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             return
         }
 
-        // 放弃当前帧，释放队列锁
         session.inFlightCommand = nil
         session.inFlightSentAt = nil
         session.inFlightRetries = 0
 
-        // 链路自愈看门狗：
-        // 连续 3 次超时 -> 先无感重订阅通知特征；连续 5 次超时 -> 主动刷新 BLE 链路并零延迟秒连
         if session.consecutiveTimeouts == 3, let notifyChar = session.notifyCharacteristic {
             log("[\(session.displayName)] 连续 3 次无回包，重新订阅通知通道自愈...")
             peripheral.setNotifyValue(false, for: notifyChar)
@@ -1065,10 +1203,9 @@ final class BLEBatteryManager: NSObject, ObservableObject {
                     peripheral.setNotifyValue(true, for: notifyChar)
                 }
             }
-        } else if session.consecutiveTimeouts >= 5 {
+        } else if session.consecutiveTimeouts >= 6 {
             log("[\(session.displayName)] 链路假死自愈：触发无缝重建连接...")
             session.consecutiveTimeouts = 0
-            // 注意不加入 manualDisconnectIDs，因此 didDisconnectPeripheral 会零延迟立刻重连！
             centralManager.cancelPeripheralConnection(peripheral)
             return
         }
@@ -1076,16 +1213,14 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         scheduleNextQueuePump(for: session)
     }
 
-    private func completeInFlightCommand(expectedCommand: UInt8, for session: BatterySession) {
+    private func completeInFlightCommand(for session: BatterySession) {
         session.consecutiveTimeouts = 0
-        if session.inFlightCommand?.rawValue == expectedCommand {
-            session.commandTimeoutWork?.cancel()
-            session.commandTimeoutWork = nil
-            session.inFlightCommand = nil
-            session.inFlightSentAt = nil
-            session.inFlightRetries = 0
-            scheduleNextQueuePump(for: session)
-        }
+        session.commandTimeoutWork?.cancel()
+        session.commandTimeoutWork = nil
+        session.inFlightCommand = nil
+        session.inFlightSentAt = nil
+        session.inFlightRetries = 0
+        scheduleNextQueuePump(for: session)
     }
 
     private func scheduleNextQueuePump(for session: BatterySession) {
@@ -1118,7 +1253,6 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         }
     }
 
-    /// 骑行或充放电（或调试开启强制 1Hz）时自动提速至 1Hz（每秒采样），驻车空闲时降回 2.5s 省电
     private var isHighRateSamplingNeeded: Bool {
         if traceStore.forceHighRateSampling { return true }
         if rideTelemetry.isActivelyRiding { return true }
@@ -1165,15 +1299,17 @@ final class BLEBatteryManager: NSObject, ObservableObject {
 
             if peripheral.state == .connected {
                 if session.writeCharacteristic == nil {
-                    attachCachedCharacteristicsOrDiscover(for: peripheral, session: session)
+                    if !session.isDiscoveringGATT {
+                        attachCachedCharacteristicsOrDiscover(for: peripheral, session: session)
+                    }
                     continue
                 }
 
-                // 静默看门狗兜底（防止既无超时也无回包的极端状态）
-                if !isBackground,
+                // 静默看门狗（已锁定协议才在 20s 断开重建，未锁定协议先给足多协议探测时间）
+                if !isBackground && session.protocolLocked,
                    let connectedAt = session.lastConnectedAt,
-                   now.timeIntervalSince(session.lastRxAt ?? connectedAt) > 18.0 {
-                    log("[\(session.displayName)] 18 秒未收到数据，触发无缝链路刷新...")
+                   now.timeIntervalSince(session.lastRxAt ?? connectedAt) > 20.0 {
+                    log("[\(session.displayName)] 20 秒未收到数据，触发无缝链路刷新...")
                     centralManager.cancelPeripheralConnection(peripheral)
                     continue
                 }
@@ -1181,11 +1317,10 @@ final class BLEBatteryManager: NSObject, ObservableObject {
                 session.pollStep += 1
                 enqueueCommand(.basicInfo, for: session, urgent: false)
                 let cellModulo = currentForegroundPollInterval <= 1.2 ? 12 : 5
-                if !isBackground && session.pollStep % cellModulo == 0 {
+                if !isBackground && session.protocolLocked && session.pollStep % cellModulo == 0 {
                     enqueueCommand(.cellVoltages, for: session, urgent: false)
                 }
 
-                // 每 15 秒刷新一次信号强度 RSSI
                 if !isBackground && now.timeIntervalSince(session.lastRSSIReadAt) >= 15.0 {
                     peripheral.readRSSI()
                     session.lastRSSIReadAt = now
@@ -1198,23 +1333,75 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             }
         }
 
-        // 前台若有已绑定电池暂时离线，每 20 秒静默补扫 8 秒，人一靠近即可秒连
-        if anyOfflineBound && !isBackground && Date().timeIntervalSince(lastAutoDiscoveryScanAt) >= 20.0 {
+        if anyOfflineBound && !isBackground && Date().timeIntervalSince(lastAutoDiscoveryScanAt) >= 18.0 {
             startAutoDiscoveryScanIfNeeded(reason: "定期静默补连离线电池", force: false)
         }
     }
 
-    // MARK: - Frame Parsing & Snapshot Publishing
+    // MARK: - Multi-Protocol Frame Handling & Snapshot Publishing
 
-    private func handleParsedFrame(_ frame: JBDProtocol.Frame, for session: BatterySession) {
-        session.lastRxAt = Date()
-        completeInFlightCommand(expectedCommand: frame.command, for: session)
+    private func handleIncomingData(_ data: Data, for session: BatterySession) {
         if traceStore.logRawHexFrames {
-            traceStore.record(.proto, level: .debug, "[\(session.displayName)] RX 0x\(String(format: "%02X", frame.command)) (\(frame.payload.count)B): \(JBDProtocol.hexString(from: frame.rawData))")
+            traceStore.record(.proto, level: .debug, "[\(session.displayName)] RAW RX (\(data.count)B): \(JBDProtocol.hexString(from: data))")
+        }
+
+        var decodedAny = false
+
+        // 1. 尝试嘉佰达 JBD 解析（自动静默过滤 DD A5 ... 77 半双工回显）
+        let jbdResult = session.jbdAssembler.append(data)
+        if jbdResult.droppedEchoes > 0 {
+            traceStore.record(.proto, level: .debug, "[\(session.displayName)] 过滤半双工 TX 回显 (\(jbdResult.droppedEchoes) 帧)")
+        }
+        for frame in jbdResult.frames {
+            decodedAny = true
+            lockProtocol(.jbd, for: session)
+            handleParsedJBDFrame(frame, for: session)
+        }
+
+        // 2. 尝试达锂 Daly 解析
+        let dalyFrames = session.dalyAssembler.append(data)
+        for frame in dalyFrames {
+            decodedAny = true
+            lockProtocol(.daly, for: session)
+            handleParsedDalyFrame(frame, for: session)
+        }
+
+        // 3. 尝试极空 JK 解析
+        let jkFrames = session.jkAssembler.append(data)
+        for parsed in jkFrames {
+            decodedAny = true
+            lockProtocol(.jk, for: session)
+            session.lastRxAt = Date()
+            completeInFlightCommand(for: session)
+            session.lastBasicInfo = parsed.basicInfo
+            session.lastCellVoltages = parsed.cellVoltages
+            publishUpdatedSnapshot(from: parsed.basicInfo, cellVoltages: parsed.cellVoltages, for: session)
+        }
+
+        // 未锁定协议前，始终把前 6 包未识别的原始 RX Hex 记录进 Trace，方便一键排查未知协议
+        if !decodedAny && !session.protocolLocked && jbdResult.droppedEchoes == 0 && session.unparsedRxTraceCount < 6 {
+            session.unparsedRxTraceCount += 1
+            traceStore.record(.proto, level: .warn, "[\(session.displayName)] 未识别原始 RX (\(data.count)B): \(JBDProtocol.hexString(from: data))")
+        }
+    }
+
+    private func lockProtocol(_ proto: BMSProtocolType, for session: BatterySession) {
+        if !session.protocolLocked || session.activeProtocol != proto {
+            session.activeProtocol = proto
+            session.protocolLocked = true
+            savePreferredProtocol(proto, for: session.id)
+            log("[\(session.displayName)] 已识别并锁定协议: \(proto.displayName)")
+        }
+    }
+
+    private func handleParsedJBDFrame(_ frame: JBDProtocol.Frame, for session: BatterySession) {
+        session.lastRxAt = Date()
+        if session.inFlightCommand?.rawValue == frame.command {
+            completeInFlightCommand(for: session)
         }
 
         guard frame.status == 0x00 else {
-            log("[\(session.displayName)] BMS 返回错误状态码: 0x\(String(format: "%02X", frame.status))")
+            traceStore.record(.proto, level: .warn, "[\(session.displayName)] JBD 状态码非 0: cmd=0x\(String(format: "%02X", frame.command)) status=0x\(String(format: "%02X", frame.status))")
             return
         }
 
@@ -1224,7 +1411,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
                 session.lastBasicInfo = info
                 publishUpdatedSnapshot(from: info, cellVoltages: session.lastCellVoltages, for: session)
             } else {
-                log("[\(session.displayName)] 0x03 基本信息长度异常: \(frame.payload.count)B")
+                traceStore.record(.proto, level: .warn, "[\(session.displayName)] JBD 0x03 长度异常: \(frame.payload.count)B")
             }
 
         case JBDProtocol.Command.cellVoltages.rawValue:
@@ -1241,12 +1428,71 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         }
     }
 
+    private func handleParsedDalyFrame(_ frame: DalyProtocol.Frame, for session: BatterySession) {
+        session.lastRxAt = Date()
+        completeInFlightCommand(for: session)
+
+        let p = frame.payload
+        guard p.count >= 8 else { return }
+
+        switch frame.command {
+        case DalyProtocol.Command.socVoltageCurrent.rawValue:
+            session.dalyVoltage = Double(JBDProtocol.readUInt16(p, at: 0)) / 10.0
+            let rawCurrent = Int(JBDProtocol.readUInt16(p, at: 4))
+            session.dalyCurrent = Double(rawCurrent - 30000) / 10.0
+            let socTenths = Double(JBDProtocol.readUInt16(p, at: 6)) / 10.0
+            session.dalySOC = max(0, min(100, Int(socTenths.rounded())))
+
+            let estNomAh = session.dalyRemAh > 0 && session.dalySOC > 5
+                ? (session.dalyRemAh / (Double(session.dalySOC) / 100.0))
+                : 20.0
+            let remAh = session.dalyRemAh > 0 ? session.dalyRemAh : (estNomAh * Double(session.dalySOC) / 100.0)
+            let info = JBDProtocol.BasicInfo(
+                voltage: session.dalyVoltage,
+                current: session.dalyCurrent,
+                remainingAh: (remAh * 100).rounded() / 100.0,
+                nominalAh: (estNomAh * 100).rounded() / 100.0,
+                cycleCount: session.dalyCycleCount,
+                protectionMask: 0,
+                softwareVersion: 0,
+                soc: session.dalySOC,
+                chargeMosOn: session.dalyChargeMos,
+                dischargeMosOn: session.dalyDischargeMos,
+                cellCount: session.dalyCellCount,
+                temperatures: session.dalyTemps
+            )
+            session.lastBasicInfo = info
+            publishUpdatedSnapshot(from: info, cellVoltages: session.lastCellVoltages, for: session)
+
+        case DalyProtocol.Command.minMaxTemp.rawValue:
+            let maxT = Double(Int(p[p.startIndex]) - 40)
+            let minT = Double(Int(p[p.startIndex + 2]) - 40)
+            session.dalyTemps = [maxT, minT].filter { $0 > -50 && $0 < 130 }
+
+        case DalyProtocol.Command.mosAndCapacity.rawValue:
+            session.dalyChargeMos = p[p.startIndex + 1] != 0
+            session.dalyDischargeMos = p[p.startIndex + 2] != 0
+            let b4 = UInt32(p[p.startIndex + 4])
+            let b5 = UInt32(p[p.startIndex + 5])
+            let b6 = UInt32(p[p.startIndex + 6])
+            let b7 = UInt32(p[p.startIndex + 7])
+            let remMah = (b4 << 24) | (b5 << 16) | (b6 << 8) | b7
+            session.dalyRemAh = Double(remMah) / 1000.0
+
+        case DalyProtocol.Command.statusInfo.rawValue:
+            session.dalyCellCount = Int(p[p.startIndex])
+            session.dalyCycleCount = Int(JBDProtocol.readUInt16(p, at: 5))
+
+        default:
+            break
+        }
+    }
+
     private func publishUpdatedSnapshot(from info: JBDProtocol.BasicInfo, cellVoltages: [Double], for session: BatterySession) {
         let idString = session.id.uuidString
         let label = boundDevice(for: session.id)?.displayLabel ?? session.displayName
         let now = Date()
 
-        // 1. 送入高精度软件库仑/能量电量计进行梯形积分与 0.1% 电量融合
         let delta = fuelGauge.ingest(
             packID: idString,
             info: info,
@@ -1293,7 +1539,6 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             (orderMap[lhs.id] ?? Int.max) < (orderMap[rhs.id] ?? Int.max)
         }
 
-        // 2. 汇总多电池精准总电量、总 Wh 与实时功率，喂给 GPS 自学习续航引擎
         let totals = fuelGauge.combinedTotals(packs: existingPacks)
         let livePacks = existingPacks.filter { $0.isConnected || now.timeIntervalSince($0.snapshot.updatedAt) <= 90 }
         let activePacks = livePacks.isEmpty ? existingPacks : livePacks
@@ -1333,7 +1578,6 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         SharedBatteryStore.shared.saveMultiState(newState)
         adjustForegroundPollingRateIfNeeded()
 
-        // 实时刷新灵动岛（前台自动启动，后台持续更新）
         liveActivity.sync(
             multiState: newState,
             displayName: settings.displayName,
@@ -1341,7 +1585,6 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             isInForeground: isInForeground
         )
 
-        // 评估低电量紧急报警通知（默认 <= 15% 触发时效性紧急预警）
         if let merged = newState.mergedSnapshot {
             alertManager.evaluate(
                 preciseSOC: totals.preciseSOC,
@@ -1413,7 +1656,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
     private func forceReloadWidgets(reason: String) {
         WidgetCenter.shared.reloadAllTimelines()
         lastWidgetReloadAt = Date()
-        log("触发小组件刷新（\(reason)）")
+        traceStore.record(.widget, level: .info, "触发小组件刷新（\(reason)）")
     }
 
     private func refreshAggregateConnectionState() {
@@ -1455,16 +1698,16 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             if total == 1, let only = settings.boundDevices.first {
                 connectionState = .connected("已连接 · \(only.displayLabel)")
             } else {
-                connectionState = .connected("已连接 \(connectedCount)/\(total) 块电池（稳定在线）")
+                connectionState = .connected("已连接 \(connectedCount)/\(total) 块电池")
             }
         } else if connectedCount > 0 {
-            let suffix = reconnectingCount > 0 ? " · \(reconnectingCount) 块靠近自动连" : " · \(total - connectedCount) 块已断开"
-            connectionState = .connected("已连接 \(connectedCount)/\(total) 块\(suffix)")
+            let suffix = reconnectingCount > 0 ? " · \(reconnectingCount) 块自动连中" : " · \(total - connectedCount) 块离线"
+            connectionState = .connected("在线 \(connectedCount)/\(total)\(suffix)")
         } else if reconnectingCount > 0 {
             if total == 1, let only = settings.boundDevices.first {
                 connectionState = .connecting("靠近自动连 · \(only.displayLabel)")
             } else {
-                connectionState = .connecting("靠近自动连 · \(total) 块电池待命")
+                connectionState = .connecting("靠近自动连 · \(total) 块待命")
             }
         } else {
             connectionState = .disconnected
@@ -1474,7 +1717,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
     private func handlePeripheralDisconnected(_ peripheral: CBPeripheral, isSystemReconnecting: Bool, error: Error?) {
         let id = peripheral.identifier
         let idString = id.uuidString
-        let label = boundDevice(for: id)?.displayLabel ?? peripheral.name ?? "JTM电池"
+        let label = boundDevice(for: id)?.displayLabel ?? peripheral.name ?? "锂电池"
         let session = ensureSession(for: id, displayName: label)
 
         session.resetLinkState()
@@ -1498,7 +1741,6 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             return
         }
 
-        // 记录近期断链频率（仅在前台极端高频抖动时才加 1.2s 节流，后台永远 0 延迟同步重挂！）
         let now = Date()
         session.recentDisconnects.append(now)
         session.recentDisconnects.removeAll(where: { now.timeIntervalSince($0) > 6.0 })
@@ -1517,14 +1759,13 @@ final class BLEBatteryManager: NSObject, ObservableObject {
     private func isLikelyJBDName(_ name: String, services: [String]) -> Bool {
         if services.contains(where: {
             let up = $0.uppercased()
-            return up.contains("FF00") || up.contains("FFE0")
+            return up.contains("FF00") || up.contains("FFE0") || up.contains("FFF0") || up.contains("6E400001")
         }) {
             return true
         }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
 
-        // 识别常见国轩/雅迪/嘉佰达 OEM 蓝牙命名，例如 YD580608A8、YD57291C53
         if lower.hasPrefix("yd") && trimmed.count >= 6 {
             let suffix = lower.dropFirst(2)
             if suffix.allSatisfy({ $0.isHexDigit }) {
@@ -1532,7 +1773,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             }
         }
 
-        let keywords = ["jbd", "xiaoxiang", "jtm", "gotion", "bms", "sp24", "sp20", "dp24", "ble", "lithium", "battery"]
+        let keywords = ["jbd", "xiaoxiang", "daly", "dl-", "jk-", "jk_", "ant-", "bms", "sp24", "sp20", "dp24", "lithium", "battery", "lifepo4"]
         return keywords.contains(where: { lower.contains($0) })
     }
 
@@ -1561,7 +1802,7 @@ extension BLEBatteryManager: CBCentralManagerDelegate {
         if let peripherals = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] {
             for restored in peripherals {
                 peripheralsByID[restored.identifier] = restored
-                let label = boundDevice(for: restored.identifier)?.displayLabel ?? restored.name ?? "JTM电池"
+                let label = boundDevice(for: restored.identifier)?.displayLabel ?? restored.name ?? "锂电池"
                 let session = ensureSession(for: restored.identifier, displayName: label)
                 session.peripheral = restored
                 restored.delegate = self
@@ -1605,12 +1846,17 @@ extension BLEBatteryManager: CBCentralManagerDelegate {
         let advName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
         let name = (advName ?? peripheral.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // 命中已绑定电池（UUID 或名称匹配）：立刻秒连！
+        // 命中已绑定电池：若离线或挂起超 8 秒仍未连上，立刻用最新发现的外设直连！
         if let matchedBound = settings.boundDevices.first(where: {
             $0.id == peripheral.identifier.uuidString || (!name.isEmpty && $0.name.caseInsensitiveCompare(name) == .orderedSame)
         }), let boundUUID = UUID(uuidString: matchedBound.id), !manualDisconnectIDs.contains(boundUUID) {
             let session = ensureSession(for: peripheral.identifier, displayName: matchedBound.displayLabel)
-            if peripheral.state == .disconnected {
+            let stuckConnecting = peripheral.state == .connecting && (session.connectInitiatedAt.map { Date().timeIntervalSince($0) > 8.0 } ?? false)
+            if stuckConnecting {
+                log("[\(matchedBound.displayLabel)] 发现新鲜广播包（\(RSSI.intValue) dBm），重置卡住的连接重新直连")
+                centralManager.cancelPeripheralConnection(peripheral)
+                initiateConnect(peripheral: peripheral, session: session, isReconnect: true)
+            } else if peripheral.state == .disconnected {
                 log("[\(matchedBound.displayLabel)] 捕捉到广播包（\(RSSI.intValue) dBm），立即直连")
                 initiateConnect(peripheral: peripheral, session: session, isReconnect: true)
             }
@@ -1646,18 +1892,17 @@ extension BLEBatteryManager: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        let label = boundDevice(for: peripheral.identifier)?.displayLabel ?? peripheral.name ?? "JTM电池"
+        let label = boundDevice(for: peripheral.identifier)?.displayLabel ?? peripheral.name ?? "锂电池"
         let session = ensureSession(for: peripheral.identifier, displayName: label)
         handleConnectedPeripheral(peripheral, session: session)
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
-        let label = boundDevice(for: peripheral.identifier)?.displayLabel ?? peripheral.name ?? "JTM电池"
+        let label = boundDevice(for: peripheral.identifier)?.displayLabel ?? peripheral.name ?? "锂电池"
         let session = ensureSession(for: peripheral.identifier, displayName: label)
         let msg = error?.localizedDescription ?? "连接超时"
         log("[\(label)] 本次尝试未连上: \(msg)")
 
-        // 自动重试期间不弹出令人焦虑的错误红条，静默退避重挂
         if isDeviceBound(peripheral.identifier) && !manualDisconnectIDs.contains(peripheral.identifier) {
             session.reconnectAttempt += 1
             let delay = min(8.0, Double(min(session.reconnectAttempt, 4)) * 1.5)
@@ -1698,27 +1943,34 @@ extension BLEBatteryManager: CBPeripheralDelegate {
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-        let label = boundDevice(for: peripheral.identifier)?.displayLabel ?? peripheral.name ?? "JTM电池"
+        let label = boundDevice(for: peripheral.identifier)?.displayLabel ?? peripheral.name ?? "锂电池"
         let session = ensureSession(for: peripheral.identifier, displayName: label)
 
         if let error {
+            session.isDiscoveringGATT = false
             log("[\(label)] 发现服务失败: \(error.localizedDescription)")
             return
         }
 
         guard let services = peripheral.services, !services.isEmpty else {
-            // 若定向发现未命中（极少数非标 OEM 保护板），自动退回一次全表发现
             if !session.fallbackFullServiceScanTried {
                 session.fallbackFullServiceScanTried = true
                 log("[\(label)] 定向服务未命中，自动切换全量发现...")
                 peripheral.discoverServices(nil)
+            } else {
+                session.isDiscoveringGATT = false
+                log("[\(label)] 全量扫描未发现任何可用服务")
             }
             return
         }
 
-        if let primary = services.first(where: { $0.uuid.uuidString.uppercased().contains(JBDProtocol.primaryServiceUUID) }) {
+        let ordered = prioritizeServices(services)
+        let uuidList = ordered.map { $0.uuid.uuidString }.joined(separator: ", ")
+        log("[\(label)] 发现服务列表: \(uuidList)")
+
+        // 优先锁定已知 BMS 服务（FF00 > Nordic UART 6E400001 > FFE0 > FFF0），避免多服务混乱
+        if let primary = ordered.first(where: { $0.uuid.uuidString.uppercased().contains(JBDProtocol.primaryServiceUUID) }) {
             savePreferredServiceUUID(primary.uuid.uuidString, for: peripheral.identifier)
-            // 对标准 FF00 服务优先定向拉取 FF01/FF02，加速建链
             peripheral.discoverCharacteristics(
                 [CBUUID(string: JBDProtocol.notifyCharacteristicUUID), CBUUID(string: JBDProtocol.writeCharacteristicUUID)],
                 for: primary
@@ -1726,52 +1978,61 @@ extension BLEBatteryManager: CBPeripheralDelegate {
             return
         }
 
-        let preferred = services.filter { svc in
-            let up = svc.uuid.uuidString.uppercased()
-            return JBDProtocol.fallbackServiceUUIDs.contains(where: { up.contains($0) })
+        if let nus = ordered.first(where: { $0.uuid.uuidString.uppercased().contains("6E400001") }) {
+            savePreferredServiceUUID(nus.uuid.uuidString, for: peripheral.identifier)
+            peripheral.discoverCharacteristics(
+                [CBUUID(string: JBDProtocol.nordicUARTWriteUUID), CBUUID(string: JBDProtocol.nordicUARTNotifyUUID)],
+                for: nus
+            )
+            return
         }
-        let nonStandard = services.filter { svc in
-            !ignoredStandardServiceUUIDs.contains(svc.uuid.uuidString.uppercased())
-        }
-        let targets = !preferred.isEmpty ? preferred : (!nonStandard.isEmpty ? nonStandard : services)
-        if let firstPreferred = preferred.first {
-            savePreferredServiceUUID(firstPreferred.uuid.uuidString, for: peripheral.identifier)
-        }
+
+        let nonStandard = ordered.filter { !ignoredStandardServiceUUIDs.contains($0.uuid.uuidString.uppercased()) }
+        let targets = nonStandard.isEmpty ? ordered : nonStandard
         for service in targets {
             peripheral.discoverCharacteristics(nil, for: service)
         }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-        let label = boundDevice(for: peripheral.identifier)?.displayLabel ?? peripheral.name ?? "JTM电池"
+        let label = boundDevice(for: peripheral.identifier)?.displayLabel ?? peripheral.name ?? "锂电池"
         let session = ensureSession(for: peripheral.identifier, displayName: label)
 
         if let error {
-            log("[\(label)] 发现特征值失败: \(error.localizedDescription)")
+            log("[\(label)] 发现特征失败 (\(service.uuid.uuidString)): \(error.localizedDescription)")
             return
         }
+
+        // 若已经锁定了可用读写通道，忽略其他无关服务的特征回调（杜绝重复订阅轰炸）
+        if session.notifyCharacteristic != nil && session.writeCharacteristic != nil {
+            return
+        }
+
         guard let chars = service.characteristics, !chars.isEmpty else {
-            // 若定向查 FF01/FF02 为空，最多回退一次全特征扫描
-            if !session.fallbackFullCharScanTried && service.uuid.uuidString.uppercased().contains(JBDProtocol.primaryServiceUUID) {
+            if !session.fallbackFullCharScanTried {
                 session.fallbackFullCharScanTried = true
                 peripheral.discoverCharacteristics(nil, for: service)
             }
             return
         }
 
-        extractJBDCharacteristics(from: chars, into: session)
+        let charDesc = chars.map { "\($0.uuid.uuidString)(p=\($0.properties.rawValue))" }.joined(separator: ", ")
+        log("[\(label)] 服务 \(service.uuid.uuidString) 特征: \(charDesc)")
 
-        if session.notifyCharacteristic != nil && session.writeCharacteristic != nil {
+        if let pair = extractPairedCharacteristics(from: chars) {
+            session.activeServiceUUID = service.uuid.uuidString
+            session.notifyCharacteristic = pair.notify
+            session.writeCharacteristic = pair.write
+            savePreferredServiceUUID(service.uuid.uuidString, for: peripheral.identifier)
             activateNotificationAndStartSync(peripheral: peripheral, session: session)
-        } else if !session.fallbackFullCharScanTried && service.uuid.uuidString.uppercased().contains(JBDProtocol.primaryServiceUUID) {
-            // 若只命中其中一个，最多补扫一次该服务全部特征
+        } else if !session.fallbackFullCharScanTried {
             session.fallbackFullCharScanTried = true
             peripheral.discoverCharacteristics(nil, for: service)
         }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
-        let label = boundDevice(for: peripheral.identifier)?.displayLabel ?? peripheral.name ?? "JTM电池"
+        let label = boundDevice(for: peripheral.identifier)?.displayLabel ?? peripheral.name ?? "锂电池"
         let session = ensureSession(for: peripheral.identifier, displayName: label)
         if let error {
             log("[\(label)] 订阅通知失败: \(error.localizedDescription)")
@@ -1781,13 +2042,15 @@ extension BLEBatteryManager: CBPeripheralDelegate {
             session.startupFallbackWork?.cancel()
             session.startupFallbackWork = nil
             enqueueCommand(.basicInfo, for: session, urgent: true)
-            enqueueCommand(.cellVoltages, for: session, urgent: false)
+            if session.protocolLocked {
+                enqueueCommand(.cellVoltages, for: session, urgent: false)
+            }
             ensurePollingTimerRunning()
         }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
-        let label = boundDevice(for: peripheral.identifier)?.displayLabel ?? peripheral.name ?? "JTM电池"
+        let label = boundDevice(for: peripheral.identifier)?.displayLabel ?? peripheral.name ?? "锂电池"
         let session = ensureSession(for: peripheral.identifier, displayName: label)
 
         if let error {
@@ -1795,9 +2058,6 @@ extension BLEBatteryManager: CBPeripheralDelegate {
             return
         }
         guard let data = characteristic.value, !data.isEmpty else { return }
-        let frames = session.frameAssembler.append(data)
-        for frame in frames {
-            handleParsedFrame(frame, for: session)
-        }
+        handleIncomingData(data, for: session)
     }
 }

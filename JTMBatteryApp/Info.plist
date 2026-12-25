@@ -9,7 +9,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh_CN</string>
 	<key>CFBundleDisplayName</key>
-	<string>JTM黄金锂电</string>
+	<string>电计</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -44,7 +44,7 @@
 	<key>NSSupportsLiveActivitiesFrequentUpdates</key>
 	<true/>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>用于通过蓝牙连接您的国轩JTM黄金锂电（嘉佰达BMS）并读取电池电量、电压与温度，同步至桌面与锁屏小组件。</string>
+	<string>用于通过蓝牙连接您的锂电池保护板（支持嘉佰达、达锂、极空等）并读取电量、电压、功率与温度，同步至桌面小组件与灵动岛。</string>
 	<key>NSBluetoothPeripheralUsageDescription</key>
 	<string>用于连接锂电池蓝牙保护板并同步实时电量到屏幕小组件。</string>
 	<key>NSLocationWhenInUseUsageDescription</key>

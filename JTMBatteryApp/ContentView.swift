@@ -2,7 +2,7 @@ import Charts
 import SwiftUI
 import UIKit
 
-// MARK: - Apple Health / iOS 26-27 Native Design Primitives
+// MARK: - Apple Health iOS 26/27 Native Design Primitives
 
 /// iOS 26/27 原生 Liquid Glass 交互胶囊（低版本自动降级为系统 .ultraThinMaterial）
 struct AdaptiveGlassCapsuleModifier: ViewModifier {
@@ -31,7 +31,37 @@ extension View {
     }
 }
 
-/// 苹果健康（Health）标准分组卡片：自动适配浅色白卡与深色 OLED 层级
+/// 苹果健康（Health）顶部柔和氛围光晕背景（完美复刻 iOS 26/27 健康「摘要」顶部渐变）
+struct AppleHealthAuroraBackdrop: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            Color(.systemGroupedBackground)
+                .ignoresSafeArea()
+
+            LinearGradient(
+                stops: colorScheme == .dark
+                    ? [
+                        .init(color: Color(red: 0.06, green: 0.25, blue: 0.24).opacity(0.85), location: 0.0),
+                        .init(color: Color(red: 0.11, green: 0.14, blue: 0.34).opacity(0.60), location: 0.16),
+                        .init(color: Color.black.opacity(0.0), location: 0.42)
+                    ]
+                    : [
+                        .init(color: Color(red: 0.72, green: 0.93, blue: 0.90).opacity(0.55), location: 0.0),
+                        .init(color: Color(red: 0.80, green: 0.86, blue: 0.98).opacity(0.35), location: 0.16),
+                        .init(color: Color(.systemGroupedBackground).opacity(0.0), location: 0.40)
+                    ],
+                startPoint: .topLeading,
+                endPoint: .bottom
+            )
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+        }
+    }
+}
+
+/// 苹果健康标准全宽分组卡片
 struct AppleHealthCard<Content: View>: View {
     @Environment(\.colorScheme) private var colorScheme
     let content: Content
@@ -57,7 +87,7 @@ struct AppleHealthCard<Content: View>: View {
     }
 }
 
-/// 苹果健康卡片标准顶栏（彩色图标 + 分类标题 + 右侧时间/提示 + 可选右箭头）
+/// 苹果健康卡片顶栏（彩色图标 + 分类标题 + 右侧时间 + 箭头）
 struct AppleHealthCardHeader: View {
     let icon: String
     let title: String
@@ -76,7 +106,7 @@ struct AppleHealthCardHeader: View {
             Spacer()
             if let trailingText {
                 Text(trailingText)
-                    .font(.caption)
+                    .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -112,6 +142,40 @@ struct MiniBatteryRing: View {
     }
 }
 
+/// 苹果健身风格同心电量环（用于「摘要」总电量主卡右侧，视觉对齐苹果健康「健身记录」）
+struct ConcentricBatteryRings: View {
+    let outerProgress: Double
+    let outerColor: Color
+    let innerProgress: Double
+    let innerColor: Color
+    let centerProgress: Double?
+    let centerColor: Color
+
+    var body: some View {
+        ZStack {
+            ringLayer(progress: outerProgress, color: outerColor, diameter: 74, lineWidth: 9)
+            ringLayer(progress: innerProgress, color: innerColor, diameter: 52, lineWidth: 9)
+            if let centerProgress {
+                ringLayer(progress: centerProgress, color: centerColor, diameter: 30, lineWidth: 8)
+            }
+        }
+        .frame(width: 78, height: 78)
+    }
+
+    private func ringLayer(progress: Double, color: Color, diameter: CGFloat, lineWidth: CGFloat) -> some View {
+        ZStack {
+            Circle()
+                .stroke(color.opacity(0.20), lineWidth: lineWidth)
+            Circle()
+                .trim(from: 0, to: CGFloat(max(0.03, min(1.0, progress / 100.0))))
+                .stroke(color.gradient, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+                .animation(.smooth(duration: 0.45), value: progress)
+        }
+        .frame(width: diameter, height: diameter)
+    }
+}
+
 // MARK: - Root TabView (iOS 26/27 Floating Liquid Glass Tab Bar)
 
 struct ContentView: View {
@@ -136,14 +200,14 @@ struct ContentView: View {
 
             BatteriesTabView()
                 .tabItem {
-                    Label("电池", systemImage: "battery.100")
+                    Label("浏览", systemImage: "square.grid.2x2.fill")
                 }
                 .tag(2)
         }
     }
 }
 
-// MARK: - Tab 1: 摘要 (Apple Health Summary)
+// MARK: - Tab 1: 摘要 (1:1 Apple Health iOS 26/27 Summary)
 
 struct SummaryTabView: View {
     @EnvironmentObject private var bleManager: BLEBatteryManager
@@ -155,76 +219,58 @@ struct SummaryTabView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(spacing: 16) {
-                    statusStrip
+            ZStack {
+                AppleHealthAuroraBackdrop()
 
-                    if let state = bleManager.multiState, let merged = state.mergedSnapshot {
-                        heroPowerCard(state: state, merged: merged)
+                ScrollView {
+                    VStack(spacing: 16) {
+                        quickActionsSection
 
-                        let alerts = state.labeledProtectionAlerts
-                        if !alerts.isEmpty {
-                            calloutCard(
-                                icon: "exclamationmark.triangle.fill",
-                                title: "保护板触发告警",
-                                message: alerts.joined(separator: "、"),
-                                tint: .red
-                            )
+                        if let state = bleManager.multiState, let merged = state.mergedSnapshot {
+                            let alerts = state.labeledProtectionAlerts
+                            if !alerts.isEmpty {
+                                calloutCard(
+                                    icon: "exclamationmark.triangle.fill",
+                                    title: "保护板触发告警",
+                                    message: alerts.joined(separator: "、"),
+                                    tint: .red
+                                )
+                            }
+
+                            if let spread = state.packVoltageSpread, spread >= 1.5 {
+                                calloutCard(
+                                    icon: "bolt.trianglebadge.exclamationmark.fill",
+                                    title: String(format: "电池组压差 %.2f V", spread),
+                                    message: "并联接入前建议将各电池电压充至接近（压差 < 1.0V），避免瞬间环流。",
+                                    tint: .orange
+                                )
+                            }
+
+                            pinnedHealthCardsSection(state: state, merged: merged)
+                        } else {
+                            if !bleManager.settings.boundDevices.isEmpty {
+                                connectingBoundCard
+                            }
+                            onboardingCard
                         }
-
-                        if let spread = state.packVoltageSpread, spread >= 1.5 {
-                            calloutCard(
-                                icon: "bolt.trianglebadge.exclamationmark.fill",
-                                title: String(format: "双电池压差 %.2f V", spread),
-                                message: "并联接入前建议将两块电池电压充至接近（压差 < 1.0V），避免瞬间环流。",
-                                tint: .orange
-                            )
-                        }
-
-                        highlightsSection(state: state, merged: merged)
-                        rangeForecastSection(state: state, merged: merged)
-                        rideSummaryShortcutCard(state: state)
-                    } else {
-                        if !bleManager.settings.boundDevices.isEmpty {
-                            connectingBoundCard
-                        }
-                        onboardingCard
                     }
-
-                    if !SharedBatteryStore.shared.hasAnySharedChannel {
-                        calloutCard(
-                            icon: "exclamationmark.circle.fill",
-                            title: "小组件共享通道未就绪",
-                            message: "当前签名未授予 App Group 或共享 Keychain。请前往「电池 → 小组件与共享容器」查看诊断。",
-                            tint: .orange
-                        )
-                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 4)
+                    .padding(.bottom, 28)
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 24)
             }
-            .background(Color(.systemGroupedBackground))
             .navigationTitle("摘要")
             .navigationBarTitleDisplayMode(.large)
+            .toolbarBackground(.hidden, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    HStack(spacing: 12) {
-                        if !bleManager.settings.boundDevices.isEmpty {
-                            Button {
-                                bleManager.requestImmediateSync()
-                            } label: {
-                                Image(systemName: "arrow.clockwise")
-                            }
-                            .accessibilityLabel("立即同步")
-                        }
-                        Button {
-                            showScannerSheet = true
-                        } label: {
-                            Image(systemName: "plus")
-                        }
-                        .accessibilityLabel("添加电池")
+                    Button {
+                        showScannerSheet = true
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.body.weight(.semibold))
                     }
+                    .accessibilityLabel("添加电池")
                 }
             }
             .sheet(isPresented: $showScannerSheet) {
@@ -234,71 +280,99 @@ struct SummaryTabView: View {
         }
     }
 
-    // MARK: - Status Strip (Liquid Glass Pill)
+    // MARK: - 快速操作 (Apple Health "快速记录" Dual Pills)
 
-    private var statusStrip: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 7) {
-                Circle()
-                    .fill(statusDotColor)
-                    .frame(width: 8, height: 8)
-                Text(bleManager.connectionState.statusText)
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
+    private var quickActionsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("快速操作")
+                    .font(.title3.bold())
+                Spacer()
+                Button("同步") {
+                    bleManager.requestImmediateSync()
+                }
+                .font(.subheadline.weight(.medium))
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .adaptiveGlassCapsule(interactive: false)
+            .padding(.horizontal, 2)
 
-            Spacer()
-
-            if rideTelemetry.isTrackingGPS {
+            HStack(spacing: 12) {
                 Button {
-                    selectedTab = 1
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "location.fill")
-                            .font(.caption2)
-                            .foregroundStyle(.green)
-                        Text(String(format: "%.1f km/h", rideTelemetry.currentSpeedKmh))
-                            .font(.footnote.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(.primary)
-                    }
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 7)
-                    .adaptiveGlassCapsule(interactive: true)
-                }
-                .buttonStyle(.plain)
-            } else if bleManager.multiState != nil {
-                Button {
-                    if liveActivity.isRunning {
-                        bleManager.stopLiveActivityManually()
+                    if bleManager.settings.boundDevices.isEmpty {
+                        showScannerSheet = true
                     } else {
-                        bleManager.startLiveActivityManually()
+                        bleManager.requestImmediateSync()
                     }
                 } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: liveActivity.isRunning ? "platter.filled.top.iphone" : "platter.top.iphone")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(liveActivity.isRunning ? Color.indigo : Color.secondary)
-                        Text(liveActivity.isRunning ? "灵动岛运行中" : "开启灵动岛")
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(.primary)
+                    HStack(spacing: 10) {
+                        Image(systemName: bleManager.connectionState.isConnected ? "antenna.radiowaves.left.and.right" : "dot.radiowaves.left.and.right")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(statusDotColor)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(bleManager.settings.boundDevices.isEmpty ? "添加电池" : "蓝牙连接")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text(shortConnectionLabel)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
                     }
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 7)
-                    .adaptiveGlassCapsule(interactive: true)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 13)
+                    .background(
+                        Color(.secondarySystemGroupedBackground).opacity(0.86),
+                        in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    )
                 }
                 .buttonStyle(.plain)
-            } else if let err = bleManager.lastErrorMessage {
-                Text(err)
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-                    .lineLimit(1)
+
+                Button {
+                    if bleManager.multiState != nil {
+                        if liveActivity.isRunning {
+                            bleManager.stopLiveActivityManually()
+                        } else {
+                            bleManager.startLiveActivityManually()
+                        }
+                    } else {
+                        selectedTab = 1
+                    }
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: liveActivity.isRunning ? "platter.filled.top.iphone" : "platter.top.iphone")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(liveActivity.isRunning ? Color.indigo : Color.teal)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("灵动岛")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text(liveActivity.isRunning ? "实时运行中" : "点击开启")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 13)
+                    .background(
+                        Color(.secondarySystemGroupedBackground).opacity(0.86),
+                        in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    )
+                }
+                .buttonStyle(.plain)
             }
         }
-        .animation(.easeInOut(duration: 0.25), value: bleManager.connectionState)
+    }
+
+    private var shortConnectionLabel: String {
+        switch bleManager.connectionState {
+        case .connected(let t): return t
+        case .connecting: return "靠近自动连"
+        case .scanning: return "扫描中..."
+        case .disconnected: return "未绑定"
+        case .bluetoothUnavailable: return "蓝牙未就绪"
+        }
     }
 
     private var statusDotColor: Color {
@@ -310,316 +384,327 @@ struct SummaryTabView: View {
         }
     }
 
-    // MARK: - Hero Battery Summary Card
+    // MARK: - 置顶 (Full-Width Apple Health Cards with Right-Side Inline Visuals)
 
-    private func heroPowerCard(state: MultiBatteryState, merged: BatterySnapshot) -> some View {
+    private func pinnedHealthCardsSection(state: MultiBatteryState, merged: BatterySnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("置顶")
+                    .font(.title3.bold())
+                Spacer()
+                Button("管理") {
+                    selectedTab = 2
+                }
+                .font(.subheadline.weight(.medium))
+            }
+            .padding(.horizontal, 2)
+
+            // 1. 总电量与双电池同心环（复刻苹果健康「健身记录」全宽三指标 + 同心环）
+            batteryFitnessRingsCard(state: state, merged: merged)
+
+            // 2. 预计续航 + 垂直胶囊柱状图（复刻苹果健康「心率变异性」右侧垂直胶囊图）
+            rangeCapsulesCard(state: state, merged: merged)
+
+            // 3. 功率与电压 + 极简圆点折线（复刻苹果健康「体重」右侧折线点图）
+            powerAndVoltageCard(state: state, merged: merged)
+
+            // 4. 电池健康与温度 + 底部微型电芯均衡柱（复刻苹果健康「步数」右侧柱状图）
+            batteryHealthCard(state: state, merged: merged)
+
+            // 5. 骑行能耗速览
+            rideSummaryShortcutCard(state: state)
+        }
+    }
+
+    private func batteryFitnessRingsCard(state: MultiBatteryState, merged: BatterySnapshot) -> some View {
         let preciseSOC = state.displayPreciseSOC
-        let accent = merged.accentColor
-        let fg = state.fuelGauge
         let rangeKm = state.autoEstimatedRangeKm
-        let remWh = fg?.remainingWh ?? merged.estimatedRemainingWh
-        let nomWh = fg?.nominalWh ?? merged.estimatedNominalWh
-
-        return AppleHealthCard {
-            VStack(alignment: .leading, spacing: 14) {
-                AppleHealthCardHeader(
-                    icon: merged.chargeState == .charging ? "bolt.batteryblock.fill" : "battery.100",
-                    title: state.isMultiPack ? "\(state.packs.count) 块电池合并电量" : bleManager.settings.displayName,
-                    tint: accent,
-                    trailingText: merged.updatedAt.formatted(.dateTime.hour().minute())
-                )
-
-                HStack(alignment: .lastTextBaseline) {
-                    HStack(alignment: .firstTextBaseline, spacing: 2) {
-                        Text(String(format: "%.1f", preciseSOC))
-                            .font(.system(size: 46, weight: .bold, design: .rounded).monospacedDigit())
-                            .foregroundStyle(.primary)
-                            .contentTransition(.numericText())
-                        Text("%")
-                            .font(.title2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Spacer()
-
-                    VStack(alignment: .trailing, spacing: 2) {
-                        HStack(alignment: .firstTextBaseline, spacing: 3) {
-                            Text("约")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Text("\(rangeKm)")
-                                .font(.system(size: 28, weight: .bold, design: .rounded).monospacedDigit())
-                                .foregroundStyle(.primary)
-                            Text("km")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                        }
-                        Text("\(Int(remWh.rounded())) / \(Int(nomWh.rounded())) Wh")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                // 苹果原生电池条
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(Color(.tertiarySystemFill))
-                        Capsule()
-                            .fill(accent.gradient)
-                            .frame(width: max(12, geo.size.width * CGFloat(max(0, min(100, preciseSOC))) / 100.0))
-                            .animation(.smooth(duration: 0.4), value: preciseSOC)
-                    }
-                }
-                .frame(height: 12)
-
-                // 状态与能耗角标行
-                HStack(spacing: 8) {
-                    Label(merged.chargeState.displayText, systemImage: merged.chargeState.symbolName)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(accent)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(accent.opacity(0.14), in: Capsule())
-
-                    if let fg {
-                        Text(String(format: "%.1f Wh/km", fg.effectiveWhPerKm))
-                            .font(.caption.weight(.medium).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-
-                    if merged.isDemoData {
-                        Text("演示")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.orange)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(Color.orange.opacity(0.14), in: Capsule())
-                    }
-
-                    Spacer()
-
-                    if let mins = fg?.estimatedRemainingMinutes, fg?.isRiding == true {
-                        Text("可骑 ≈\(mins)分")
-                            .font(.caption.weight(.medium).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                // 多电池并排健康子卡
-                if state.packs.count >= 2 {
-                    Divider()
-                    HStack(spacing: 10) {
-                        ForEach(state.packs) { pack in
-                            NavigationLink {
-                                PackDetailView(packID: pack.id)
-                            } label: {
-                                packMiniTile(pack: pack)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func packMiniTile(pack: BatteryPackRecord) -> some View {
-        let liveState = bleManager.connectionState(for: pack.id)
-        let isOnline = pack.snapshot.isDemoData || liveState == .connected
-
-        return HStack(spacing: 10) {
-            MiniBatteryRing(
-                soc: pack.snapshot.displayPreciseSOC,
-                tint: pack.snapshot.accentColor,
-                size: 40,
-                lineWidth: 4.5
-            )
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(isOnline ? Color.green : Color.orange)
-                        .frame(width: 6, height: 6)
-                    Text(pack.compactLabel)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                }
-                Text(String(format: "%.1fV · %+.1fA", pack.snapshot.voltage, pack.snapshot.current))
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(10)
-        .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-    }
-
-    // MARK: - Highlights Section (Apple Health "要点")
-
-    private func highlightsSection(state: MultiBatteryState, merged: BatterySnapshot) -> some View {
-        let columns = [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
-        let remWh = state.fuelGauge?.remainingWh ?? merged.estimatedRemainingWh
-        let spreadText = state.packVoltageSpread.map { String(format: "压差 %.2fV", $0) } ?? "\(merged.cellCount > 0 ? merged.cellCount : 24)串"
-
-        return VStack(alignment: .leading, spacing: 10) {
-            Text("要点")
-                .font(.title3.bold())
-                .padding(.horizontal, 4)
-
-            LazyVGrid(columns: columns, spacing: 12) {
-                healthMetricCard(
-                    icon: "bolt.circle.fill",
-                    title: state.isMultiPack ? "合并功率" : "实时功率",
-                    tint: .blue,
-                    value: String(format: "%.0f", abs(merged.powerWatts)),
-                    unit: "W",
-                    footnote: String(format: "%+.2f A", merged.current)
-                )
-                healthMetricCard(
-                    icon: "battery.100",
-                    title: "剩余能量",
-                    tint: .green,
-                    value: String(format: "%.0f", remWh),
-                    unit: "Wh",
-                    footnote: String(format: "%.2f / %.0f Ah", merged.remainingAh, merged.nominalAh)
-                )
-                healthMetricCard(
-                    icon: "waveform.path.ecg",
-                    title: state.isMultiPack ? "平均电压" : "总电压",
-                    tint: .orange,
-                    value: String(format: "%.2f", merged.voltage),
-                    unit: "V",
-                    footnote: spreadText
-                )
-                healthMetricCard(
-                    icon: "thermometer.medium",
-                    title: state.isMultiPack ? "最高温度" : "电池温度",
-                    tint: (merged.maxTemperature ?? 25) > 45 ? .red : .indigo,
-                    value: merged.maxTemperature.map { String(format: "%.1f", $0) } ?? "--",
-                    unit: "°C",
-                    footnote: "循环 \(merged.cycleCount) 次"
-                )
-            }
-        }
-    }
-
-    private func healthMetricCard(
-        icon: String,
-        title: String,
-        tint: Color,
-        value: String,
-        unit: String,
-        footnote: String
-    ) -> some View {
-        AppleHealthCard {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 5) {
-                    Image(systemName: icon)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(tint)
-                    Text(title)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(tint)
-                        .lineLimit(1)
-                }
-
-                HStack(alignment: .firstTextBaseline, spacing: 3) {
-                    Text(value)
-                        .font(.system(size: 26, weight: .bold, design: .rounded).monospacedDigit())
-                        .foregroundStyle(.primary)
-                        .minimumScaleFactor(0.75)
-                        .lineLimit(1)
-                    Text(unit)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
-
-                Text(footnote)
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-        }
-    }
-
-    // MARK: - Range Forecast Section (Native SwiftUI Charts)
-
-    private func rangeForecastSection(state: MultiBatteryState, merged: BatterySnapshot) -> some View {
         let remWh = state.fuelGauge?.remainingWh ?? merged.estimatedRemainingWh
         let nomWh = state.fuelGauge?.nominalWh ?? merged.estimatedNominalWh
-        let scenarios = rideTelemetry.efficiencyProfile.scenarioRanges(remainingWh: remWh)
-        let fullKm = state.fuelGauge?.learnedFullRangeKm ?? rideTelemetry.efficiencyProfile.estimatedFullRangeKm(nominalWh: nomWh)
+        let timeText = merged.updatedAt.formatted(.dateTime.hour().minute())
 
-        return VStack(alignment: .leading, spacing: 10) {
-            Text("续航预测")
-                .font(.title3.bold())
-                .padding(.horizontal, 4)
+        let outerVal = state.packs.first?.snapshot.displayPreciseSOC ?? preciseSOC
+        let innerVal = state.packs.count >= 2
+            ? state.packs[1].snapshot.displayPreciseSOC
+            : (nomWh > 0 ? (remWh / nomWh * 100.0) : preciseSOC)
+        let centerVal: Double? = state.packs.count >= 2 ? preciseSOC : nil
 
+        return Button {
+            selectedTab = 2
+        } label: {
             AppleHealthCard {
                 VStack(alignment: .leading, spacing: 14) {
                     AppleHealthCardHeader(
-                        icon: "road.lanes",
-                        title: "按车速推算剩余续航",
-                        tint: .blue,
-                        trailingText: "满电 ≈ \(fullKm) km"
+                        icon: merged.chargeState == .charging ? "bolt.batteryblock.fill" : "battery.100",
+                        title: state.isMultiPack ? "\(bleManager.settings.displayName)（\(state.packs.count)块合并）" : bleManager.settings.displayName,
+                        tint: merged.accentColor,
+                        trailingText: timeText,
+                        showChevron: true
                     )
 
-                    Chart(scenarios) { item in
-                        BarMark(
-                            x: .value("续航", item.rangeKm),
-                            y: .value("工况", item.band.title)
-                        )
-                        .foregroundStyle(scenarioColor(item.band).gradient)
-                        .cornerRadius(6)
-                        .annotation(position: .trailing, alignment: .leading, spacing: 6) {
-                            Text("\(item.rangeKm) km")
-                                .font(.caption.weight(.bold).monospacedDigit())
-                                .foregroundStyle(.primary)
-                        }
-                    }
-                    .chartXAxis(.hidden)
-                    .chartYAxis {
-                        AxisMarks { value in
-                            AxisValueLabel {
-                                if let title = value.as(String.self) {
-                                    Text(title)
-                                        .font(.caption.weight(.medium))
+                    HStack(alignment: .center, spacing: 12) {
+                        HStack(alignment: .bottom, spacing: 14) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("总电量")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(merged.accentColor)
+                                HStack(alignment: .firstTextBaseline, spacing: 1) {
+                                    Text(String(format: "%.1f", preciseSOC))
+                                        .font(.system(size: 26, weight: .bold, design: .rounded).monospacedDigit())
                                         .foregroundStyle(.primary)
+                                        .contentTransition(.numericText())
+                                    Text("%")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("剩余能量")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.cyan)
+                                HStack(alignment: .firstTextBaseline, spacing: 2) {
+                                    Text("\(Int(remWh.rounded()))")
+                                        .font(.system(size: 20, weight: .bold, design: .rounded).monospacedDigit())
+                                        .foregroundStyle(.primary)
+                                    Text("Wh")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("容量")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.orange)
+                                HStack(alignment: .firstTextBaseline, spacing: 2) {
+                                    Text(String(format: "%.1f", merged.remainingAh))
+                                        .font(.system(size: 20, weight: .bold, design: .rounded).monospacedDigit())
+                                        .foregroundStyle(.primary)
+                                    Text("Ah")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+
+                        Spacer(minLength: 4)
+
+                        ConcentricBatteryRings(
+                            outerProgress: outerVal,
+                            outerColor: merged.accentColor,
+                            innerProgress: innerVal,
+                            innerColor: .cyan,
+                            centerProgress: centerVal,
+                            centerColor: .orange
+                        )
+                    }
+
+                    if state.packs.count >= 2 {
+                        Divider()
+                        HStack(spacing: 10) {
+                            ForEach(Array(state.packs.enumerated()), id: \.element.id) { idx, pack in
+                                let online = pack.snapshot.isDemoData || bleManager.connectionState(for: pack.id) == .connected
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(online ? (idx == 0 ? Color.green : Color.cyan) : Color.orange)
+                                        .frame(width: 7, height: 7)
+                                    Text(pack.compactLabel)
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                    Text(String(format: "%.1f%%", pack.snapshot.displayPreciseSOC))
+                                        .font(.caption.weight(.bold).monospacedDigit())
+                                        .foregroundStyle(.primary)
+                                    Text(String(format: "%.1fV", pack.snapshot.voltage))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                if idx == 0 && state.packs.count >= 2 {
+                                    Spacer(minLength: 4)
+                                }
+                            }
+                        }
+                    } else if merged.isDemoData {
+                        Text("当前展示演示数据 · 预计续航 \(rangeKm) km")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func rangeCapsulesCard(state: MultiBatteryState, merged: BatterySnapshot) -> some View {
+        let remWh = state.fuelGauge?.remainingWh ?? merged.estimatedRemainingWh
+        let scenarios = rideTelemetry.efficiencyProfile.scenarioRanges(remainingWh: remWh)
+        let rangeKm = state.autoEstimatedRangeKm
+        let rate = state.fuelGauge?.effectiveWhPerKm ?? rideTelemetry.efficiencyProfile.ewmaWhPerKm
+        let maxKm = max(1, scenarios.map { $0.rangeKm }.max() ?? rangeKm)
+
+        return Button {
+            selectedTab = 1
+        } label: {
+            AppleHealthCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    AppleHealthCardHeader(
+                        icon: "road.lanes",
+                        title: "预计续航",
+                        tint: .cyan,
+                        trailingText: String(format: "%.1f Wh/km", rate),
+                        showChevron: true
+                    )
+
+                    HStack(alignment: .bottom) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(rideTelemetry.efficiencyProfile.isCalibrated ? "自学习估算" : "物理模型估算")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                                Text("\(rangeKm)")
+                                    .font(.system(size: 32, weight: .bold, design: .rounded).monospacedDigit())
+                                    .foregroundStyle(.primary)
+                                Text("公里")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        Spacer()
+
+                        // 苹果健康「心率变异性」风格垂直胶囊迷你柱图（低/中/高速续航对比）
+                        HStack(alignment: .bottom, spacing: 7) {
+                            ForEach(Array(scenarios.enumerated()), id: \.element.id) { idx, item in
+                                let ratio = CGFloat(item.rangeKm) / CGFloat(maxKm)
+                                let barHeight = max(14, 44 * ratio)
+                                VStack(spacing: 4) {
+                                    ZStack(alignment: .top) {
+                                        Capsule()
+                                            .fill(idx == 1 ? Color.cyan.opacity(0.32) : Color(.tertiarySystemFill))
+                                            .frame(width: 9, height: barHeight)
+                                        Circle()
+                                            .fill(idx == 1 ? Color.cyan : Color.secondary.opacity(0.65))
+                                            .frame(width: 7, height: 7)
+                                            .padding(.top, 1)
+                                    }
+                                    Text(idx == 0 ? "低" : (idx == 1 ? "中" : "高"))
+                                        .font(.system(size: 9, weight: .medium))
+                                        .foregroundStyle(.secondary)
                                 }
                             }
                         }
                     }
-                    .frame(height: 126)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+    }
 
-                    HStack {
-                        Text(state.fuelGauge?.calibrationLabel ?? rideTelemetry.efficiencyProfile.calibrationLabel)
-                            .font(.caption2)
+    private func powerAndVoltageCard(state: MultiBatteryState, merged: BatterySnapshot) -> some View {
+        let powerW = Int(abs(merged.powerWatts).rounded())
+        let isCharging = merged.chargeState == .charging
+
+        return AppleHealthCard {
+            VStack(alignment: .leading, spacing: 10) {
+                AppleHealthCardHeader(
+                    icon: isCharging ? "bolt.fill" : "waveform.path.ecg",
+                    title: isCharging ? "充电功率" : "实时功率与电压",
+                    tint: .blue,
+                    trailingText: String(format: "%.2f V", merged.voltage)
+                )
+
+                HStack(alignment: .bottom) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(String(format: "电流 %+.2f A · %@", merged.current, merged.chargeState.displayText))
+                            .font(.caption)
                             .foregroundStyle(.secondary)
-                        Spacer()
-                        if !rideTelemetry.hasLocationPermission {
-                            Button("开启 GPS 自动校准") {
-                                rideTelemetry.requestLocationPermission()
-                            }
-                            .font(.caption2.weight(.semibold))
+                        HStack(alignment: .firstTextBaseline, spacing: 4) {
+                            Text("\(powerW)")
+                                .font(.system(size: 32, weight: .bold, design: .rounded).monospacedDigit())
+                                .foregroundStyle(.primary)
+                            Text("瓦")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.secondary)
                         }
                     }
+
+                    Spacer()
+
+                    // 苹果健康「体重」风格极简圆点连线指示器
+                    HStack(spacing: 0) {
+                        Circle()
+                            .stroke(Color.secondary.opacity(0.45), lineWidth: 2)
+                            .frame(width: 9, height: 9)
+                        Rectangle()
+                            .fill(Color.blue.opacity(0.55))
+                            .frame(width: 42, height: 2)
+                        Circle()
+                            .fill(Color.blue)
+                            .frame(width: 10, height: 10)
+                    }
+                    .padding(.bottom, 10)
                 }
             }
         }
     }
 
-    private func scenarioColor(_ band: SpeedBand) -> Color {
-        switch band {
-        case .low: return .green
-        case .medium: return .blue
-        case .high: return .orange
-        default: return .indigo
-        }
-    }
+    private func batteryHealthCard(state: MultiBatteryState, merged: BatterySnapshot) -> some View {
+        let tempStr = merged.maxTemperature.map { String(format: "%.1f", $0) } ?? "--"
+        let cellCount = merged.cellCount > 0 ? merged.cellCount : 24
+        let sampleCells = state.packs.first?.snapshot.cellVoltages ?? []
 
-    // MARK: - Ride Summary Shortcut Card
+        return Button {
+            selectedTab = 2
+        } label: {
+            AppleHealthCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    AppleHealthCardHeader(
+                        icon: "thermometer.medium",
+                        title: "温度与循环健康",
+                        tint: (merged.maxTemperature ?? 25) > 45 ? .red : .orange,
+                        trailingText: "循环 \(merged.cycleCount) 次",
+                        showChevron: true
+                    )
+
+                    HStack(alignment: .bottom) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(cellCount) 串电池组 · 最高温度")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                                Text(tempStr)
+                                    .font(.system(size: 32, weight: .bold, design: .rounded).monospacedDigit())
+                                    .foregroundStyle(.primary)
+                                Text("°C")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        Spacer()
+
+                        // 苹果健康「步数」风格底部微型电芯柱图
+                        HStack(alignment: .bottom, spacing: 4) {
+                            let heights: [CGFloat] = sampleCells.isEmpty
+                                ? [22, 26, 24, 28, 25, 29, 27]
+                                : sampleCells.prefix(7).map { v in
+                                    let norm = max(0.2, min(1.0, (v - 2.8) / 0.85))
+                                    return 12 + 24 * CGFloat(norm)
+                                }
+                            ForEach(Array(heights.enumerated()), id: \.offset) { idx, h in
+                                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                    .fill(idx == heights.count - 1 ? Color.orange : Color(.tertiarySystemFill))
+                                    .frame(width: 7, height: h)
+                            }
+                        }
+                        .padding(.bottom, 4)
+                    }
+                }
+            }
+        }
+        .buttonStyle(.plain)
+    }
 
     private func rideSummaryShortcutCard(state: MultiBatteryState) -> some View {
         let trip = state.isDemoData ? state.fuelGauge?.activeTrip : (rideTelemetry.activeTrip ?? rideTelemetry.efficiencyProfile.recentTrips.first)
@@ -629,47 +714,32 @@ struct SummaryTabView: View {
             selectedTab = 1
         } label: {
             AppleHealthCard {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 10) {
                     AppleHealthCardHeader(
                         icon: "figure.outdoor.cycle",
-                        title: isLive ? "本次骑行能耗" : "最近一次骑行",
+                        title: isLive ? "本次骑行统计" : "最近骑行",
                         tint: .teal,
-                        trailingText: trip != nil ? "查看分速图表" : "前往开启 GPS",
+                        trailingText: trip != nil ? RideTripRecord.formatDuration(max(trip!.movingSeconds, trip!.totalSeconds)) : "点击开启 GPS",
                         showChevron: true
                     )
 
                     if let trip {
-                        HStack(spacing: 14) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("里程")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                Text(String(format: "%.2f km", trip.distanceKm))
-                                    .font(.headline.weight(.bold).monospacedDigit())
+                        HStack(alignment: .lastTextBaseline, spacing: 16) {
+                            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                                Text(String(format: "%.2f", trip.distanceKm))
+                                    .font(.system(size: 28, weight: .bold, design: .rounded).monospacedDigit())
                                     .foregroundStyle(.primary)
-                            }
-                            Divider().frame(height: 28)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("耗电")
-                                    .font(.caption2)
+                                Text("公里")
+                                    .font(.caption.weight(.semibold))
                                     .foregroundStyle(.secondary)
-                                Text(String(format: "%.1f Wh", trip.netConsumedWh))
-                                    .font(.headline.weight(.bold).monospacedDigit())
-                                    .foregroundStyle(.primary)
                             }
-                            Divider().frame(height: 28)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("平均能耗")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                Text(trip.whPerKm.map { String(format: "%.1f Wh/km", $0) } ?? "--")
-                                    .font(.headline.weight(.bold).monospacedDigit())
-                                    .foregroundStyle(.teal)
-                            }
-                            Spacer(minLength: 0)
+                            Spacer()
+                            Text(String(format: "耗电 %.1f Wh · %.1f Wh/km", trip.netConsumedWh, trip.whPerKm ?? 0))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
                         }
                     } else {
-                        Text("骑行时自动按 1Hz 采集电流电压并结合 GPS 统计各速度区间耗时与真实续航。")
+                        Text("骑行自动以 1Hz 软件电量计叠加 GPS 统计各速度段耗时与真实续航。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -697,7 +767,7 @@ struct SummaryTabView: View {
             Spacer(minLength: 0)
         }
         .padding(14)
-        .background(tint.opacity(0.11), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
     private var connectingBoundCard: some View {
@@ -731,9 +801,9 @@ struct SummaryTabView: View {
                         .font(.largeTitle)
                         .foregroundStyle(.green)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("连接您的锂电池")
+                        Text("连接您的智能电池")
                             .font(.headline)
-                        Text("支持双电池并发无感连接、1Hz 软件电量计与 GPS 自学习续航")
+                        Text("兼容嘉佰达 JBD、达锂 Daly、极空 JK 等多种锂电保护板，支持多电池合并电量与 GPS 自学习续航")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

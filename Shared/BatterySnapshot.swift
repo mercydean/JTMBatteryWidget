@@ -490,11 +490,11 @@ struct BatterySnapshot: Codable, Equatable {
         }
     }
 
-    /// JTM 黄金锂电 72V 20Ah (24S 磷酸铁锂) 单块演示样本
+    /// 多电池演示样本（通用锂电池组）
     static func demoSample(
         soc: Int = 86,
         charging: Bool = false,
-        deviceName: String = "JTM-72V20Ah (演示)",
+        deviceName: String = "锂电池 #1 (演示)",
         peripheralUUID: String? = "demo-pack-1"
     ) -> BatterySnapshot {
         let baseCell = 3.22 + (Double(soc) / 100.0) * 0.14
@@ -525,7 +525,22 @@ struct BatterySnapshot: Codable, Equatable {
     }
 }
 
-/// 已绑定的蓝牙电池记录（支持双电池/多电池）
+/// 支持的锂电池保护板通信协议类型
+enum BMSProtocolType: String, Codable, CaseIterable, Equatable {
+    case jbd   // 嘉佰达 / 小象电动 (0xDD 0xA5 ...)
+    case daly  // 达锂 / 通用 0xA5 协议
+    case jk    // 极空 JK-BMS (0xAA 0x55 0x90 0xEB ...)
+
+    var displayName: String {
+        switch self {
+        case .jbd: return "嘉佰达 JBD"
+        case .daly: return "达锂 Daly"
+        case .jk: return "极空 JK"
+        }
+    }
+}
+
+/// 已绑定的蓝牙电池记录（支持双电池/多电池与多品牌保护板）
 struct BoundBatteryDevice: Codable, Identifiable, Equatable {
     /// CBPeripheral.identifier.uuidString
     var id: String
@@ -533,8 +548,10 @@ struct BoundBatteryDevice: Codable, Identifiable, Equatable {
     var name: String
     /// 用户自定义别名（例如 电池1 / 主电）
     var alias: String? = nil
-    /// 已发现的嘉佰达主服务 UUID（如 FF00 / FFE0），下次重连定向发现可提速 3~5 倍
+    /// 已发现的主服务 UUID（如 FF00 / 6E400001 / FFE0 / FFF0），重连定向提速
     var preferredServiceUUID: String? = nil
+    /// 自动探测并锁定的保护板协议类型
+    var preferredProtocol: BMSProtocolType? = nil
     /// 绑定时间
     var addedAt: Date = Date()
 
@@ -764,7 +781,7 @@ struct MultiBatteryState: Codable, Equatable {
 
 /// 用户配置（存储于共享容器，供主 App 与小组件共享）
 struct BatteryUserSettings: Codable, Equatable {
-    var displayName: String = "JTM黄金锂电"
+    var displayName: String = "我的电池组"
     /// 已废弃的手动续航字段（仅保留解码兼容性，不再需要用户手动输入）
     var fullRangeKm: Double = 80.0
     /// 已绑定的蓝牙电池列表（支持双电池/多电池自动重连与合并显示）
@@ -782,7 +799,7 @@ struct BatteryUserSettings: Codable, Equatable {
     }
 
     init(
-        displayName: String = "JTM黄金锂电",
+        displayName: String = "我的电池组",
         fullRangeKm: Double = 80.0,
         boundDevices: [BoundBatteryDevice] = [],
         savedPeripheralUUID: String? = nil,
@@ -797,7 +814,9 @@ struct BatteryUserSettings: Codable, Equatable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.displayName = try container.decodeIfPresent(String.self, forKey: .displayName) ?? "JTM黄金锂电"
+        let rawName = try container.decodeIfPresent(String.self, forKey: .displayName) ?? "我的电池组"
+        // 自动将旧版默认品牌名迁移为通用名称
+        self.displayName = (rawName == "JTM黄金锂电") ? "我的电池组" : rawName
         self.fullRangeKm = try container.decodeIfPresent(Double.self, forKey: .fullRangeKm) ?? 80.0
         self.savedPeripheralUUID = try container.decodeIfPresent(String.self, forKey: .savedPeripheralUUID)
         self.savedPeripheralName = try container.decodeIfPresent(String.self, forKey: .savedPeripheralName)
@@ -807,9 +826,10 @@ struct BatteryUserSettings: Codable, Equatable {
             devices.append(
                 BoundBatteryDevice(
                     id: legacyID,
-                    name: savedPeripheralName ?? "JTM电池",
+                    name: savedPeripheralName ?? "锂电池",
                     alias: nil,
                     preferredServiceUUID: nil,
+                    preferredProtocol: nil,
                     addedAt: Date()
                 )
             )

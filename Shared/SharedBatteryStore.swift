@@ -467,6 +467,7 @@ final class SharedBatteryStore {
             if entry.hasSuffix(".*") {
                 let prefix = String(entry.dropLast(2))
                 add("\(prefix).com.jtmbattery.shared")
+                add("\(prefix).com.jtmbattery.app")
             } else {
                 add(entry)
             }
@@ -475,6 +476,16 @@ final class SharedBatteryStore {
         // 从 Team ID / ApplicationIdentifierPrefix 推导
         for teamID in provisionInfo.teamIDs {
             add("\(teamID).com.jtmbattery.shared")
+            add("\(teamID).com.jtmbattery.app")
+            if let bid = Bundle.main.bundleIdentifier {
+                var baseID = bid
+                if baseID.hasSuffix(".Widget") {
+                    baseID = String(baseID.dropLast(".Widget".count))
+                } else if baseID.contains(".Widget.") {
+                    baseID = baseID.replacingOccurrences(of: ".Widget.", with: ".")
+                }
+                add("\(teamID).\(baseID)")
+            }
         }
 
         return candidates
