@@ -38,14 +38,10 @@ struct RideTabView: View {
                             rideTelemetry.requestLocationPermission()
                         }
                     } else if rideTelemetry.activeTrip != nil {
-                        Button("结束行程") {
+                        Button("结束") {
                             rideTelemetry.endCurrentTrip()
                         }
                         .tint(.orange)
-                    } else {
-                        Button("开始记录") {
-                            rideTelemetry.startTripManually()
-                        }
                     }
                 }
             }
@@ -124,10 +120,6 @@ struct RideTabView: View {
                         tripStat(label: "耗电 Ah / %", value: String(format: "%.2fAh · %.1f%%", trip.consumedAh, trip.socUsed))
                         tripStat(label: "平均能耗", value: trip.whPerKm.map { String(format: "%.1f Wh/km", $0) } ?? "--")
                     }
-                } else {
-                    Text("拧电门开始骑行后，将自动以 1Hz 软件电量计叠加 GPS 车速统计里程与能耗；停车 2 分钟后自动休眠 GPS 省电。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -175,10 +167,10 @@ struct RideTabView: View {
                         Divider()
                         SpeedBandBreakdownRows(trip: trip)
                     } else {
-                        Text("暂无速度区间数据。骑行一段距离后，这里会展示 0-5 / 5-25 / 25-45 / 45-65 / 65+ km/h 各跑了多久、用了多少 Wh。")
+                        Text("暂无数据")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .padding(.vertical, 8)
+                            .padding(.vertical, 6)
                     }
                 }
             }
@@ -229,7 +221,7 @@ struct RideTabView: View {
                     Spacer()
                 }
 
-                Text("已采集有效骑行 \(String(format: "%.2f", profile.totalTrackedKm)) km · 仅在全部已绑定电池在线且真实放电时更新，坐汽车或地铁自动过滤。")
+                Text("已采样 \(String(format: "%.1f", profile.totalTrackedKm)) km")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -247,7 +239,7 @@ struct RideTabView: View {
 
             if trips.isEmpty {
                 AppleHealthCard {
-                    Text("停车超过 5 分钟或开始充电时，已完成的骑行记录会自动归档到这里（最多保留 20 条）。")
+                    Text("暂无行程")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

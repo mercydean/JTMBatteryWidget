@@ -40,8 +40,6 @@ struct BatteriesTabView: View {
                     }
                 } header: {
                     Text("已绑定电池（\(bleManager.settings.boundDevices.count)）")
-                } footer: {
-                    Text("支持同时绑定多块蓝牙保护板（自动识别嘉佰达 JBD / 达锂 Daly / 极空 JK / Nordic UART），后台无感保持连接并合并总电量。")
                 }
 
                 // 2. 演示电池（当处于演示预览模式且尚未绑定真机时可点入查看 24 串电芯图）
@@ -483,9 +481,7 @@ struct BLEScannerSheet: View {
                 }
 
                 Section {
-                    Toggle("仅显示疑似蓝牙保护板设备", isOn: $onlyLikelyBMS)
-                } footer: {
-                    Text("兼容嘉佰达 / 达锂 / 极空 / YD 等多品牌电池，可连续点选添加多块，添加后点左上角「完成」。")
+                    Toggle("仅显示蓝牙保护板", isOn: $onlyLikelyBMS)
                 }
 
                 Section("周边蓝牙设备（\(filteredDevices.count)）") {
@@ -598,9 +594,7 @@ struct EfficiencyModelSettingsView: View {
                     LabeledContent("推算满电续航", value: "≈ \(profile.estimatedFullRangeKm(nominalWh: nomWh)) km")
                 }
             } header: {
-                Text("自学习参数（无需手动输入）")
-            } footer: {
-                Text("仅在所有已绑定电池在线且处于真实放电骑行状态时吸收样本，自动过滤汽车/地铁等被动位移。")
+                Text("自学习参数")
             }
 
             Section("操作") {
@@ -716,8 +710,6 @@ struct DebugAndTraceWorkbenchView: View {
                 }
             } header: {
                 Text("灵动岛 & 锁屏实时活动")
-            } footer: {
-                Text("提示：iOS 规定灵动岛需在前台首次启动，启动后退到后台或锁屏时会随蓝牙/GPS 唤醒实时更新电量、剩余里程与实时功率。")
             }
 
             // 2. 低电量紧急报警通知
@@ -753,9 +745,7 @@ struct DebugAndTraceWorkbenchView: View {
                         .foregroundStyle(.secondary)
                 }
             } header: {
-                Text("低电量紧急报警（时效性通知）")
-            } footer: {
-                Text("电量低于设定阈值（默认 15%）时推送时效性紧急通知并响铃震动，低于 8% 二次危急提醒；充回阈值 +3% 后自动重置，充电中不误报。")
+                Text("低电量紧急报警")
             }
 
             // 3. 调试开关与测试工具

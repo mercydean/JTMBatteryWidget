@@ -564,8 +564,8 @@ struct BoundBatteryDevice: Codable, Identifiable, Equatable {
 
     var compactLabel: String {
         let label = displayLabel
-        if label.count <= 6 { return label }
-        return String(label.prefix(6))
+        if label.count <= 8 { return label }
+        return "···\(label.suffix(4))"
     }
 }
 
@@ -578,8 +578,8 @@ struct BatteryPackRecord: Codable, Identifiable, Equatable {
 
     var compactLabel: String {
         let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.count <= 6 { return trimmed }
-        return String(trimmed.prefix(6))
+        if trimmed.count <= 8 { return trimmed }
+        return "···\(trimmed.suffix(4))"
     }
 }
 
@@ -781,7 +781,7 @@ struct MultiBatteryState: Codable, Equatable {
 
 /// 用户配置（存储于共享容器，供主 App 与小组件共享）
 struct BatteryUserSettings: Codable, Equatable {
-    var displayName: String = "我的电池组"
+    var displayName: String = "电池组"
     /// 已废弃的手动续航字段（仅保留解码兼容性，不再需要用户手动输入）
     var fullRangeKm: Double = 80.0
     /// 已绑定的蓝牙电池列表（支持双电池/多电池自动重连与合并显示）
@@ -799,7 +799,7 @@ struct BatteryUserSettings: Codable, Equatable {
     }
 
     init(
-        displayName: String = "我的电池组",
+        displayName: String = "电池组",
         fullRangeKm: Double = 80.0,
         boundDevices: [BoundBatteryDevice] = [],
         savedPeripheralUUID: String? = nil,
@@ -814,9 +814,9 @@ struct BatteryUserSettings: Codable, Equatable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        let rawName = try container.decodeIfPresent(String.self, forKey: .displayName) ?? "我的电池组"
-        // 自动将旧版默认品牌名迁移为通用名称
-        self.displayName = (rawName == "JTM黄金锂电") ? "我的电池组" : rawName
+        let rawName = try container.decodeIfPresent(String.self, forKey: .displayName) ?? "电池组"
+        // 自动将旧版默认品牌名迁移为简洁通用名称
+        self.displayName = (rawName == "JTM黄金锂电" || rawName == "我的电池组") ? "电池组" : rawName
         self.fullRangeKm = try container.decodeIfPresent(Double.self, forKey: .fullRangeKm) ?? 80.0
         self.savedPeripheralUUID = try container.decodeIfPresent(String.self, forKey: .savedPeripheralUUID)
         self.savedPeripheralName = try container.decodeIfPresent(String.self, forKey: .savedPeripheralName)
