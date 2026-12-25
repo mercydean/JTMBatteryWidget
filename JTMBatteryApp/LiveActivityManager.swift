@@ -144,7 +144,7 @@ final class LiveActivityManager: ObservableObject {
     func handleReturnToForeground(multiState: MultiBatteryState?, displayName: String, isAnyPackConnected: Bool) {
         if !isAnyPackConnected && multiState?.isDemoData != true {
             if isRunning || !Activity<BatteryLiveActivityAttributes>.activities.isEmpty {
-                scheduleDisconnectAutoEnd(graceSeconds: 6.0, reason: "回到前台且蓝牙未连接，自动关闭灵动岛")
+                scheduleDisconnectAutoEnd(graceSeconds: 18.0, reason: "回到前台且蓝牙未连接，自动关闭灵动岛")
             }
             return
         }

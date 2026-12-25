@@ -158,6 +158,38 @@ final class JBDFrameAssembler {
     }
 
     func append(_ chunk: Data) -> (frames: [JBDProtocol.Frame], droppedEchoes: Int) {
+        // 兼容部分嘉佰达/定制 BMS 连接后自动主动推送的 206B 封装帧（55 AA 00 11 + 完整 JBD 0x03/0x04 负载 + 16位校验 + 0x77）
+        // 严格校验 16-bit JBD checksum 与 0x77 帧尾，0ms 秒出实时电量，彻底省去首包 3.8s 超时等待！
+        if chunk.count >= 43,
+           chunk[chunk.startIndex] == 0x55,
+           chunk[chunk.startIndex + 1] == 0xAA,
+           chunk[chunk.startIndex + 2] == 0x00,
+           chunk[chunk.startIndex + 3] == 0x11 {
+            let b = chunk.startIndex
+            // 1) 尝试提取 36B 基本信息负载 (0x03, len=0x24)
+            if chunk[b + 42] == 0x77 {
+                let payload = Data(chunk[(b + 4)..<(b + 40)])
+                let expectedCS = (UInt16(chunk[b + 40]) << 8) | UInt16(chunk[b + 41])
+                var csInput = Data([0x00, 0x24])
+                csInput.append(payload)
+                if JBDProtocol.computeChecksum(bytes: csInput) == expectedCS {
+                    return ([JBDProtocol.Frame(command: 0x03, status: 0x00, payload: payload, rawData: chunk)], 0)
+                }
+            }
+            // 2) 尝试提取 48B 单体电芯负载 (0x04, len=0x30)
+            if chunk.count >= 55, chunk[b + 54] == 0x77 {
+                let payload = Data(chunk[(b + 4)..<(b + 52)])
+                let expectedCS = (UInt16(chunk[b + 52]) << 8) | UInt16(chunk[b + 53])
+                var csInput = Data([0x00, 0x30])
+                csInput.append(payload)
+                if JBDProtocol.computeChecksum(bytes: csInput) == expectedCS {
+                    return ([JBDProtocol.Frame(command: 0x04, status: 0x00, payload: payload, rawData: chunk)], 0)
+                }
+            }
+            // 非标准载荷的 55 AA 00 11 帧直接丢弃，避免尾部字节干扰 0xDD 帧头搜索
+            return ([], 0)
+        }
+
         buffer.append(chunk)
         var frames: [JBDProtocol.Frame] = []
         var droppedEchoes = 0
