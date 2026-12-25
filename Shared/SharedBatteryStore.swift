@@ -137,7 +137,7 @@ final class SharedBatteryStore {
 
     func loadMultiState() -> MultiBatteryState? {
         let decoder = JSONDecoder()
-        decoder.dateEncodingStrategy = .iso8601
+        decoder.dateDecodingStrategy = .iso8601
 
         var candidates: [MultiBatteryState] = []
 
@@ -208,7 +208,7 @@ final class SharedBatteryStore {
 
     private func loadLegacySnapshot() -> BatterySnapshot? {
         let decoder = JSONDecoder()
-        decoder.dateEncodingStrategy = .iso8601
+        decoder.dateDecodingStrategy = .iso8601
 
         if let fileURL = legacySnapshotFileURL,
            let data = try? Data(contentsOf: fileURL),
@@ -245,7 +245,7 @@ final class SharedBatteryStore {
 
     func loadSettings() -> BatteryUserSettings {
         let decoder = JSONDecoder()
-        decoder.dateEncodingStrategy = .iso8601
+        decoder.dateDecodingStrategy = .iso8601
 
         if let fileURL = settingsFileURL,
            let data = try? Data(contentsOf: fileURL),
