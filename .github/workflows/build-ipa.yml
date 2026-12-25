@@ -2,7 +2,7 @@ name: Build Unsigned iOS IPA
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, init-app ]
   workflow_dispatch:
 
 jobs:
