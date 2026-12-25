@@ -9,6 +9,7 @@ struct AdaptiveGlassCapsuleModifier: ViewModifier {
     var interactive: Bool = true
 
     func body(content: Content) -> some View {
+        #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             if interactive {
                 content.glassEffect(.regular.interactive(), in: .capsule)
@@ -18,6 +19,9 @@ struct AdaptiveGlassCapsuleModifier: ViewModifier {
         } else {
             content.background(.ultraThinMaterial, in: Capsule())
         }
+        #else
+        content.background(.ultraThinMaterial, in: Capsule())
+        #endif
     }
 }
 
