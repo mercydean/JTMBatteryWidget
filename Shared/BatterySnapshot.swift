@@ -475,18 +475,18 @@ struct BatterySnapshot: Codable, Equatable {
         return flags.compactMap { (protectionMask & $0.0) != 0 ? $0.1 : nil }
     }
 
-    /// 电量颜色（用于 App 与 Widget 统一视觉）
+    /// 电量颜色（采用 iOS 原生语义色，自动适配浅色/深色模式与小组件）
     var accentColor: Color {
         if chargeState == .charging {
-            return Color(red: 0.20, green: 0.78, blue: 0.95)
+            return .cyan
         }
         switch soc {
         case 50...100:
-            return Color(red: 0.22, green: 0.80, blue: 0.45)
+            return .green
         case 20..<50:
-            return Color(red: 0.95, green: 0.72, blue: 0.22)
+            return .orange
         default:
-            return Color(red: 0.95, green: 0.30, blue: 0.28)
+            return .red
         }
     }
 

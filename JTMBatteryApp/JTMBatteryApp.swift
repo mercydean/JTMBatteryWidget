@@ -12,7 +12,6 @@ struct JTMBatteryApp: App {
             ContentView()
                 .environmentObject(bleManager)
                 .environmentObject(bleManager.rideTelemetry)
-                .preferredColorScheme(.dark)
                 .onOpenURL { url in
                     if url.scheme == "jtmbattery" {
                         bleManager.requestImmediateSync()
