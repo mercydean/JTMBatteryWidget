@@ -1,4 +1,6 @@
+import BackgroundTasks
 import SwiftUI
+import WidgetKit
 
 @main
 struct JTMBatteryApp: App {
@@ -25,6 +27,19 @@ struct JTMBatteryApp: App {
                         break
                     }
                 }
+        }
+        .backgroundTask(.appRefresh(BLEBatteryManager.backgroundRefreshTaskID)) {
+            await MainActor.run {
+                bleManager.scheduleBackgroundRefresh()
+                bleManager.requestImmediateSync()
+            }
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            await MainActor.run {
+                if let state = bleManager.multiState {
+                    SharedBatteryStore.shared.saveMultiState(state)
+                    WidgetCenter.shared.reloadAllTimelines()
+                }
+            }
         }
     }
 }

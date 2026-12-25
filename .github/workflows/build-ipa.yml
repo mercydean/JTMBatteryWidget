@@ -38,8 +38,9 @@ jobs:
             DEVELOPMENT_TEAM="" \
             build
 
-      - name: Package unsigned IPA
+      - name: Embed entitlements and package unsigned IPA
         run: |
+          set -euo pipefail
           APP_PATH="build/Build/Products/Release-iphoneos/JTMBattery.app"
           APPEX_PATH="$APP_PATH/PlugIns/JTMBatteryWidgetExtension.appex"
 
@@ -54,8 +55,24 @@ jobs:
             exit 1
           fi
 
+          # Ad-hoc sign extension first, then main app, so both Mach-O binaries embed
+          # com.apple.security.application-groups for SideStore / AltStore / Sideloadly resigning.
+          codesign --force --sign - --entitlements JTMBatteryWidget/JTMBatteryWidget.entitlements "$APPEX_PATH"
+          codesign --force --sign - --entitlements JTMBatteryApp/JTMBattery.entitlements "$APP_PATH"
+
+          echo "=== Embedded entitlements: Widget Extension ==="
+          APPEX_ENT=$(codesign -d --entitlements - --xml "$APPEX_PATH" 2>/dev/null)
+          echo "$APPEX_ENT"
+          echo "$APPEX_ENT" | grep -q "com.apple.security.application-groups"
+
+          echo "=== Embedded entitlements: Main App ==="
+          APP_ENT=$(codesign -d --entitlements - --xml "$APP_PATH" 2>/dev/null)
+          echo "$APP_ENT"
+          echo "$APP_ENT" | grep -q "com.apple.security.application-groups"
+
+          rm -rf Payload JTMBattery-unsigned.ipa
           mkdir -p Payload
-          cp -R "$APP_PATH" Payload/
+          ditto "$APP_PATH" "Payload/JTMBattery.app"
           zip -qr JTMBattery-unsigned.ipa Payload
           ls -lh JTMBattery-unsigned.ipa
 
