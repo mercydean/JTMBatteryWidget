@@ -148,15 +148,13 @@ final class SharedBatteryStore {
     private static func extractAppGroupsFromMobileProvision() -> [String]? {
         guard let url = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
               let rawData = try? Data(contentsOf: url),
-              let rawString = String(data: rawData, encoding: .iso88591),
-              let startRange = rawString.range(of: "<?xml"),
-              let endRange = rawString.range(of: "</plist>") else {
+              let startRange = rawData.range(of: Data("<?xml".utf8)),
+              let endRange = rawData.range(of: Data("</plist>".utf8), in: startRange.lowerBound..<rawData.endIndex) else {
             return nil
         }
 
-        let xmlString = String(rawString[startRange.lowerBound..<endRange.upperBound])
-        guard let xmlData = xmlString.data(using: .utf8),
-              let plist = try? PropertyListSerialization.propertyList(from: xmlData, format: nil) as? [String: Any],
+        let xmlData = Data(rawData[startRange.lowerBound..<endRange.upperBound])
+        guard let plist = try? PropertyListSerialization.propertyList(from: xmlData, format: nil) as? [String: Any],
               let entitlements = plist["Entitlements"] as? [String: Any],
               let groups = entitlements["com.apple.security.application-groups"] as? [String] else {
             return nil
