@@ -658,6 +658,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             endBackgroundExecutionIfNeeded()
             connectAllBoundDevices(reason: "切回前台")
             ensurePollingTimerRunning()
+            alertManager.clearBackgroundConnectNotification(resetLatch: true)
             liveActivity.handleReturnToForeground(
                 multiState: multiState,
                 displayName: settings.localizedDisplayName,
@@ -821,6 +822,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         if peripheral.state == .connected {
             markSessionConnected(session)
         liveActivity.cancelDisconnectAutoEnd()
+        alertManager.cancelScheduledBackgroundConnectClear()
             if session.writeCharacteristic != nil && session.notifyCharacteristic != nil {
                 enqueueCommand(.basicInfo, for: session, urgent: true)
             } else if !session.isDiscoveringGATT {
@@ -972,6 +974,7 @@ final class BLEBatteryManager: NSObject, ObservableObject {
         session.resetLinkState()
         markSessionConnected(session)
         liveActivity.cancelDisconnectAutoEnd()
+        alertManager.cancelScheduledBackgroundConnectClear()
 
         if alertManager.authorizationStatus == .notDetermined {
             alertManager.requestPermissionIfNeeded()
@@ -1725,6 +1728,16 @@ final class BLEBatteryManager: NSObject, ObservableObject {
                 isCharging: merged.chargeState == .charging,
                 isDemoData: false
             )
+
+            // 后台自动连上且灵动岛尚未开启时，发一条静音轻提示通知，点一下进前台 0ms 秒开灵动岛
+            if !isInForeground && anyOnline && !liveActivity.isRunning && traceStore.autoStartLiveActivity {
+                alertManager.notifyBackgroundConnectedIfNeeded(
+                    preciseSOC: totals.preciseSOC,
+                    estimatedRangeKm: fgSnapshot.estimatedRangeKm,
+                    voltage: merged.voltage,
+                    isCharging: merged.chargeState == .charging
+                )
+            }
         }
 
         if delta.dischargedWh > 0.01 || delta.chargedWh > 0.01 {
@@ -1909,10 +1922,12 @@ final class BLEBatteryManager: NSObject, ObservableObject {
             return sessions[u]?.rawState == .connected
         }
         if !anyRawConnected {
+            let grace: TimeInterval = immediate ? 0.0 : 18.0
             liveActivity.scheduleDisconnectAutoEnd(
-                graceSeconds: immediate ? 0.0 : 18.0,
+                graceSeconds: grace,
                 reason: immediate ? "已断开蓝牙，立即关闭灵动岛" : "离开车辆蓝牙断开超 18 秒，自动关闭灵动岛"
             )
+            alertManager.scheduleClearBackgroundConnectNotification(after: grace)
         }
     }
 
@@ -1972,6 +1987,7 @@ extension BLEBatteryManager: CBCentralManagerDelegate {
                     session.lastConnectedAt = Date()
                     markSessionConnected(session)
         liveActivity.cancelDisconnectAutoEnd()
+        alertManager.cancelScheduledBackgroundConnectClear()
                     log("[\(label)] 恢复在线状态，快速恢复读写通道")
                     attachCachedCharacteristicsOrDiscover(for: restored, session: session)
                 case .connecting:
@@ -2001,6 +2017,7 @@ extension BLEBatteryManager: CBCentralManagerDelegate {
             }
             if multiState?.isDemoData != true {
                 liveActivity.stopAll(reason: "手机蓝牙已关闭，自动关闭灵动岛")
+                alertManager.clearBackgroundConnectNotification(resetLatch: true)
             }
             refreshAggregateConnectionState()
         default:

@@ -279,3 +279,6 @@
 "电量不足" = "Low Battery";
 "骑行中" = "Riding";
 "待机在线" = "Standby";
+"电车充电中 · %.1f%%" = "EV Charging · %.1f%%";
+"电车已连接 · %.1f%%" = "EV Connected · %.1f%%";
+"预计续航约 %lld km（%.1fV），轻点显示灵动岛" = "Est. %lld km range (%.1fV). Tap to show Live Activity.";
